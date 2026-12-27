@@ -85,7 +85,7 @@ export class LocalPostgres {
 }
 
 /** Applique les migrations manquantes. Chacune est atomique : en cas d'échec, la base reste inchangée. */
-export async function migrate(url: string, migrationsDir: string) {
+export async function migrate(url: string, migrationsDir: string, beforeUpgrade: () => Promise<unknown>) {
   const db = new Client({ connectionString: url });
   await db.connect();
   try {
@@ -97,6 +97,7 @@ export async function migrate(url: string, migrationsDir: string) {
     const names = readdirSync(migrationsDir, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name).sort();
     const unknown = [...applied.keys()].filter((n) => !names.includes(n));
     if (unknown.length) throw new Error('La base a été créée par une version plus récente du logiciel. Mettez ce PC à jour.');
+    if (applied.size && names.some((n) => !applied.has(n))) await beforeUpgrade();
     for (const name of names) {
       const sql = readFileSync(join(migrationsDir, name, 'migration.sql'), 'utf8').replace(/\r\n/g, '\n');
       const checksum = createHash('sha256').update(sql).digest('hex');

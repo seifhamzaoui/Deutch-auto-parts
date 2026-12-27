@@ -6,3 +6,4 @@ bundle/
 .env
 *.log
 *.tsbuildinfo
+apps/web/public/vendor/

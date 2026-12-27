@@ -1,6 +1,10 @@
-import { Permission } from '@prisma/client';
-import { Transform } from 'class-transformer';
-import { ArrayUnique, IsArray, IsBoolean, IsEnum, IsOptional, IsString, Length, Matches, MaxLength } from 'class-validator';
+import { applyDecorators } from '@nestjs/common';
+import { Permission, ReferenceType, SaleType } from '@prisma/client';
+import { Transform, Type } from 'class-transformer';
+import {
+  ArrayMaxSize, ArrayMinSize, ArrayUnique, IsArray, IsBoolean, IsDateString, IsEnum, IsInt, IsNumber, IsOptional,
+  IsString, IsUUID, Length, Matches, Max, MaxLength, Min, ValidateNested,
+} from 'class-validator';
 
 const Trim = () => Transform(({ value }) => (typeof value === 'string' ? value.trim() : value));
 const Username = () => Transform(({ value }) => (typeof value === 'string' ? value.trim().toLowerCase() : value));
@@ -36,4 +40,139 @@ export class UpdateUserDto {
 export class ChangePasswordDto {
   @IsString() @MaxLength(128) currentPassword: string;
   @IsString() @Length(8, 128, PASSWORD) newPassword: string;
+}
+
+// --- Modules métier ---------------------------------------------------------
+const Text = (max: number, message?: string) => applyDecorators(Trim(), IsString(), MaxLength(max, message ? { message } : undefined));
+const Required = (label: string, max = 200) =>
+  applyDecorators(Trim(), IsString(), Length(1, max, { message: `${label} : champ obligatoire.` }));
+const Money = (label: string) => applyDecorators(
+  IsNumber({ maxDecimalPlaces: 2 }, { message: `${label} : montant invalide (2 décimales maximum).` }),
+  Min(0, { message: `${label} : le montant ne peut pas être négatif.` }),
+  Max(99_999_999_999, { message: `${label} : montant trop élevé.` }),
+);
+const PositiveMoney = (label: string) => applyDecorators(
+  Money(label), Min(0.01, { message: `${label} : le montant doit être supérieur à 0.` }));
+const Quantity = (min = 1) => applyDecorators(
+  IsInt({ message: 'La quantité doit être un nombre entier.' }),
+  Min(min, { message: `La quantité doit être au moins ${min}.` }), Max(1_000_000));
+const Day = () => IsDateString({ strict: true }, { message: 'Date invalide.' });
+const Items = (type: () => Function, message: string) => applyDecorators(
+  IsArray(), ArrayMinSize(1, { message }), ArrayMaxSize(500), ValidateNested({ each: true }), Type(type));
+
+export class ReferenceDto {
+  @IsEnum(ReferenceType) type: ReferenceType;
+  @Required('Référence', 80) value: string;
+}
+class ProductFields {
+  @Required('Désignation') designation: string;
+  @Text(1000) compatibleVehicles: string;
+  @Text(100) brand: string;
+  @IsArray() @ArrayMaxSize(50) @ValidateNested({ each: true }) @Type(() => ReferenceDto) references: ReferenceDto[];
+  @Money('Prix de vente') salePrice: number;
+  @Text(100) location: string;
+}
+export class CreateProductDto extends ProductFields {
+  @Quantity(0) quantity: number;
+  @IsOptional() @Money("Prix d'achat") purchasePrice?: number;
+}
+export class UpdateProductDto extends ProductFields {
+  @IsOptional() @Money("Prix d'achat") purchasePrice?: number;
+}
+export class CorrectStockDto {
+  @Quantity(0) quantity: number;
+  @Quantity(0) expected: number;
+  @Required('Motif') reason: string;
+}
+export class PurchaseLineDto extends ProductFields {
+  @IsOptional() @IsInt() productId?: number;
+  @Quantity() quantity: number;
+  @Money("Prix d'achat") unitPrice: number;
+}
+export class CreatePurchaseDto {
+  @IsUUID() requestId: string;
+  @Required('Fournisseur') supplier: string;
+  @IsOptional() @Text(100) supplierInvoice?: string;
+  @Money('Transport') transportTotal: number;
+  @Items(() => PurchaseLineDto, 'Ajoutez au moins une pièce.') lines: PurchaseLineDto[];
+}
+export class MatchDto {
+  @IsArray() @ArrayMaxSize(500) @IsString({ each: true }) @MaxLength(80, { each: true }) references: string[];
+}
+
+export class ClientDto {
+  @Required('Nom du client') name: string;
+  @Text(300) address: string;
+  @Text(50) phone: string;
+  @Text(1000) observation: string;
+}
+export class PaymentDto {
+  @IsUUID() requestId: string;
+  @PositiveMoney('Versement') amount: number;
+  @Text(500) observation: string;
+}
+
+export class SaleLineDto {
+  @IsInt() productId: number;
+  @Quantity() quantity: number;
+  @Money('Prix unitaire') unitPrice: number;
+}
+export class CreateSaleDto {
+  @IsUUID() requestId: string;
+  @IsEnum(SaleType) type: SaleType;
+  @IsOptional() @IsInt() clientId?: number;
+  @IsOptional() @ValidateNested() @Type(() => ClientDto) client?: ClientDto;
+  @IsOptional() @Text(30) plate?: string;
+  @IsOptional() @Text(30) vin?: string;
+  @Text(1000) observation: string;
+  @Money('Remise') discount: number;
+  @Money('Montant payé') paid: number;
+  @IsOptional() @Day() dueDate?: string;
+  @Items(() => SaleLineDto, 'Ajoutez au moins une pièce.') lines: SaleLineDto[];
+}
+export class ReturnLineDto {
+  @IsInt() saleLineId: number;
+  @Quantity() quantity: number;
+}
+export class CreateReturnDto {
+  @Items(() => ReturnLineDto, 'Choisissez au moins une pièce.') lines: ReturnLineDto[];
+  @Money('Remboursement') refunded: number;
+  @Required('Motif') reason: string;
+}
+
+export class OpenDayDto {
+  @Day() date: string;
+  @Money('Fond de caisse') openingFund: number;
+}
+export class CloseDayDto {
+  @Money('Caisse réelle') countedCash: number;
+}
+export class CashOutDto {
+  @PositiveMoney('Montant') amount: number;
+  @Required('Motif') reason: string;
+  @Text(500) observation: string;
+}
+export class SetPinDto {
+  @Matches(/^\d{4}$/, { message: 'Le code PIN doit contenir 4 chiffres.' }) pin: string;
+  @IsString() @MaxLength(128) password: string;
+}
+export class PinDto {
+  @IsString() @MaxLength(4) pin: string;
+}
+export class ShopDto {
+  @Required('Nom du magasin') name: string;
+  @Text(300) address: string;
+  @Text(100) phone: string;
+  @Text(300) legal: string;
+  @Text(300) footer: string;
+  @Matches(/^(data:image\/(png|jpeg);base64,[A-Za-z0-9+/=]+)?$/, { message: 'Logo : image PNG ou JPEG uniquement.' })
+  @MaxLength(700_000, { message: 'Logo trop volumineux (500 Ko maximum).' })
+  logo: string;
+}
+export class BackupDirDto {
+  @Text(300) dir: string;
+}
+export class RestoreDto {
+  @IsString() @MaxLength(100) file: string;
+  @IsString() @MaxLength(128) password: string;
 }

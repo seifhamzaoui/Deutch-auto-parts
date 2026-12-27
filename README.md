@@ -27,6 +27,8 @@ Ne jamais modifier une migration déjà livrée : le serveur refuserait de déma
 
 ## Publier une mise à jour
 
-1. Une seule fois : remplacer `A-CONFIGURER` dans `apps/desktop/electron-builder.yml` (dépôt GitHub public).
-2. Augmenter `version` dans `apps/desktop/package.json` et `apps/server/package.json`, puis `npm run dist`.
-3. Créer une release GitHub `vX.Y.Z` avec le `.exe`, le `.exe.blockmap` et `latest.yml`.
+1. Augmenter `version` dans `apps/desktop/package.json` et `apps/server/package.json`, puis `npm install` et commit.
+2. Pousser le tag : `git tag v0.3.0 && git push origin main v0.3.0`.
+
+GitHub Actions lance les tests, crée l'installateur et publie la release. Les PC installés la détectent ensuite seuls.
+Le dépôt indiqué dans `apps/desktop/electron-builder.yml` doit rester public.

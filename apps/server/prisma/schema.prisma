@@ -70,11 +70,13 @@ model User {
 }
 
 model Session {
-  tokenHash String   @id
-  userId    Int
-  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
-  createdAt DateTime @default(now()) @db.Timestamptz(3)
-  expiresAt DateTime @db.Timestamptz(3)
+  tokenHash   String    @id
+  userId      Int
+  user        User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  createdAt   DateTime  @default(now()) @db.Timestamptz(3)
+  expiresAt   DateTime  @db.Timestamptz(3)
+  /// Module Bénéfices déverrouillé par le code PIN jusqu'à cette heure
+  profitUntil DateTime? @db.Timestamptz(3)
 
   @@index([userId])
 }
@@ -105,6 +107,8 @@ model Product {
   finalPurchasePrice Decimal  @default(0) @db.Decimal(14, 2)
   salePrice          Decimal  @default(0) @db.Decimal(14, 2)
   location           String   @default("")
+  /// Désignation, marque, véhicules et références, sans accents ni majuscules
+  searchText         String   @default("")
   archived           Boolean  @default(false)
   createdAt          DateTime @default(now()) @db.Timestamptz(3)
   updatedAt          DateTime @updatedAt @db.Timestamptz(3)
@@ -141,6 +145,8 @@ model Supplier {
 
 model Purchase {
   id                   Int            @id @default(autoincrement())
+  /// Évite un double enregistrement si le poste renvoie la même demande
+  requestId            String?        @unique
   supplierId           Int
   supplier             Supplier       @relation(fields: [supplierId], references: [id], onDelete: Restrict)
   supplierInvoice      String?
@@ -217,25 +223,26 @@ model Client {
 }
 
 model Sale {
-  id           Int          @id @default(autoincrement())
-  invoiceNo    String       @unique
-  type         SaleType     @default(STANDARD)
-  date         DateTime     @default(now()) @db.Timestamptz(3)
-  clientId     Int
-  client       Client       @relation(fields: [clientId], references: [id], onDelete: Restrict)
-  plate        String?
-  vin          String?
-  observation  String       @default("")
-  discount     Decimal      @default(0) @db.Decimal(14, 2)
-  total        Decimal      @db.Decimal(14, 2)
+  id          Int          @id @default(autoincrement())
+  requestId   String?      @unique
+  invoiceNo   String       @unique
+  type        SaleType     @default(STANDARD)
+  date        DateTime     @default(now()) @db.Timestamptz(3)
+  clientId    Int
+  client      Client       @relation(fields: [clientId], references: [id], onDelete: Restrict)
+  plate       String?
+  vin         String?
+  observation String       @default("")
+  discount    Decimal      @default(0) @db.Decimal(14, 2)
+  total       Decimal      @db.Decimal(14, 2)
   /// Payé au moment de la vente. Les versements ultérieurs sont dans Payment.
-  paidAtSale   Decimal      @default(0) @db.Decimal(14, 2)
+  paidAtSale  Decimal      @default(0) @db.Decimal(14, 2)
   /// Échéance, pour les retards de paiement
-  dueDate      DateTime?    @db.Date
-  userId       Int
-  user         User         @relation(fields: [userId], references: [id], onDelete: Restrict)
-  lines        SaleLine[]
-  returns      SaleReturn[]
+  dueDate     DateTime?    @db.Date
+  userId      Int
+  user        User         @relation(fields: [userId], references: [id], onDelete: Restrict)
+  lines       SaleLine[]
+  returns     SaleReturn[]
 
   @@index([date])
   @@index([clientId])
@@ -265,6 +272,8 @@ model SaleReturn {
   saleId   Int
   sale     Sale             @relation(fields: [saleId], references: [id], onDelete: Restrict)
   date     DateTime         @default(now()) @db.Timestamptz(3)
+  /// Valeur des pièces reprises, remise de la vente déduite
+  amount   Decimal          @db.Decimal(14, 2)
   /// Montant rendu en espèces ; le reste réduit la dette
   refunded Decimal          @default(0) @db.Decimal(14, 2)
   reason   String           @default("")
@@ -289,6 +298,7 @@ model SaleReturnLine {
 /// Versement d'un client sur sa dette
 model Payment {
   id          Int      @id @default(autoincrement())
+  requestId   String?  @unique
   clientId    Int
   client      Client   @relation(fields: [clientId], references: [id], onDelete: Restrict)
   date        DateTime @default(now()) @db.Timestamptz(3)
@@ -330,4 +340,10 @@ model CashOut {
 model Counter {
   name  String @id
   value Int    @default(0)
+}
+
+/// Paramètres du magasin (informations de facture, dossier de sauvegarde...)
+model Setting {
+  key   String @id
+  value Json
 }

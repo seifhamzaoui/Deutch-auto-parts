@@ -1,15 +1,23 @@
 {
   "name": "@dap/web",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
-  "scripts": { "dev": "vite", "build": "tsc --noEmit && vite build" },
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build"
+  },
   "dependencies": {
     "lucide-react": "^0.500",
     "react": "^19",
     "react-dom": "^19",
     "react-router-dom": "^7",
-    "socket.io-client": "^4"
+    "socket.io-client": "^4",
+    "jspdf": "^3",
+    "jspdf-autotable": "^5",
+    "pdfjs-dist": "^5",
+    "tesseract.js": "^6",
+    "@tesseract.js-data/fra": "^1"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4",

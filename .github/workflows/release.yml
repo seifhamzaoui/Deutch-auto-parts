@@ -1,0 +1,36 @@
+# Pousser un tag vX.Y.Z teste le logiciel, crée l'installateur et publie la release.
+name: Release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - name: Vérifier que le tag correspond à la version
+        run: |
+          for p in desktop server; do
+            test "v$(node -p "require('./apps/$p/package.json').version")" = "$GITHUB_REF_NAME"
+          done
+      - run: npm ci
+      - run: npm test
+      - run: npm run dist
+      - run: npm run test:bundle
+      - name: Publier
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd apps/desktop/release
+          gh release create "$GITHUB_REF_NAME" DeutschAutoParts-Setup-*.exe DeutschAutoParts-Setup-*.exe.blockmap latest.yml \
+            --title "Deutsch Auto Parts ${GITHUB_REF_NAME#v}" --generate-notes --verify-tag

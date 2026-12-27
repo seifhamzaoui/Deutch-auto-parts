@@ -4,6 +4,8 @@ import { NestFactory } from '@nestjs/core';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import { resolve } from 'node:path';
 import { AppModule } from './app.module';
+import { createBackup } from './backup';
+import { localBackupDir } from './settings.controller';
 import { LocalPostgres, migrate } from './postgres';
 
 const env = (name: string) => {
@@ -33,11 +35,14 @@ async function main() {
 
   try {
     process.env.DATABASE_URL = await pg.start();
-    await migrate(process.env.DATABASE_URL, process.env.DAP_MIGRATIONS ?? resolve(__dirname, '../prisma/migrations'));
+    await migrate(process.env.DATABASE_URL, process.env.DAP_MIGRATIONS ?? resolve(__dirname, '../prisma/migrations'),
+      // Sauvegarde automatique avant toute mise à jour de la base
+      () => createBackup(process.env.DATABASE_URL!, localBackupDir(), 'avantmaj'));
 
     app = await NestFactory.create<NestExpressApplication>(AppModule, { logger: ['error', 'warn'], forceCloseConnections: true });
     app.setGlobalPrefix('api');
     app.useGlobalPipes(new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true }));
+    app.useBodyParser('json', { limit: '2mb' });
     app.disable('x-powered-by');
     // Interface pour les téléphones ; les PC utilisent celle incluse dans le logiciel.
     app.useStaticAssets(process.env.DAP_WEB ?? resolve(__dirname, '../../web/dist'));

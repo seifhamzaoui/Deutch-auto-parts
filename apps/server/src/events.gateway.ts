@@ -26,6 +26,10 @@ export class EventsGateway implements OnGatewayConnection {
     this.server.to('authenticated').emit('changed', entity);
   }
 
+  disconnectAll() {
+    this.server.disconnectSockets(true);
+  }
+
   disconnectUser(userId: number) {
     this.server.in(`user:${userId}`).disconnectSockets(true);
   }

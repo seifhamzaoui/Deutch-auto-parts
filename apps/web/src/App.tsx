@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { api, ApiError, desktop, getToken, isOlder, setOnExpired, setToken, subscribe, type Info, type User } from './api';
+import { AppContext } from './lib';
 import { ChooseRole, Login, ServerAddress, Setup } from './pages/Auth';
 import { Shell } from './Shell';
 import { CenterCard, ErrorText } from './ui';
@@ -68,7 +69,9 @@ export function App() {
     setView('login');
   };
 
-  if (view === 'app' && user) return <Shell user={user} online={online} revision={revision} onLogout={logout} />;
+  if (view === 'app' && user) {
+    return <AppContext value={{ user, revision }}><Shell user={user} online={online} revision={revision} onLogout={logout} /></AppContext>;
+  }
   if (view === 'login') return <Login onLogin={signedIn} onChangeServer={() => setView('server')} />;
   if (view === 'setup') return <Setup onLogin={signedIn} />;
   if (view === 'role') {

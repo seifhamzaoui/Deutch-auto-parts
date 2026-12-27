@@ -13,8 +13,9 @@ export type AuthedRequest = Request & { user: User; token: string };
 export const Public = () => SetMetadata('public', true);
 /** Réservé au propriétaire : Journal, Bénéfices, utilisateurs, sauvegardes. */
 export const OwnerOnly = () => SetMetadata('ownerOnly', true);
-/** Exige ce droit (le propriétaire les possède tous). */
-export const RequirePermission = (p: Permission) => SetMetadata('permission', p);
+/** Exige au moins un de ces droits (le propriétaire les possède tous). */
+export const RequirePermission = (...p: Permission[]) => SetMetadata('permission', p);
+export const can = (user: User, ...p: Permission[]) => user.role === 'OWNER' || p.some((x) => user.permissions.includes(x));
 
 export const CurrentUser = createParamDecorator(
   (_: unknown, ctx: ExecutionContext) => ctx.switchToHttp().getRequest<AuthedRequest>().user,
@@ -38,8 +39,8 @@ export class AuthGuard implements CanActivate {
     req.token = token;
 
     if (user.role === 'OWNER') return true;
-    const permission = meta<Permission>('permission');
-    if (meta<boolean>('ownerOnly') || (permission && !user.permissions.includes(permission))) {
+    const permission = meta<Permission[]>('permission');
+    if (meta<boolean>('ownerOnly') || (permission && !can(user, ...permission))) {
       throw new ForbiddenException('Accès non autorisé.');
     }
     return true;

@@ -1,0 +1,206 @@
+import {
+  Body, ConflictException, Controller, ForbiddenException, Get, HttpCode, NotFoundException, Param, ParseIntPipe,
+  Patch, Post, Query,
+} from '@nestjs/common';
+import type { Product, ProductReference, User } from '@prisma/client';
+import { can, CurrentUser, RequirePermission } from './auth.guard';
+import { audit, buildSearchText, D, normRef, page, paged, searchFilter, Tx } from './common';
+import { CorrectStockDto, CreateProductDto, MatchDto, ReferenceDto, UpdateProductDto } from './dto';
+import { EventsGateway } from './events.gateway';
+import { PrismaService } from './prisma.service';
+
+export const seesCosts = (u: User) => can(u, 'PURCHASE_PRICES_VIEW', 'PURCHASES');
+const view = (u: User, { searchText, ...p }: Product & { references: ProductReference[] }) => {
+  const base = { ...p, references: p.references.map(({ type, value }) => ({ type, value })) };
+  if (seesCosts(u)) return base;
+  const { purchasePrice, finalPurchasePrice, ...rest } = base;
+  return rest;
+};
+
+/** Écritures de fiches une à la fois : deux postes ne peuvent pas créer le même doublon. */
+export const lockCatalog = (tx: Tx) => tx.$executeRaw`SELECT pg_advisory_xact_lock(727002)`;
+
+export function cleanReferences(refs: ReferenceDto[]) {
+  const seen = new Map<string, { type: ReferenceDto['type']; value: string; normalized: string }>();
+  for (const r of refs) {
+    const normalized = normRef(r.value) || r.value.toUpperCase();
+    const key = `${r.type}|${normalized}`;
+    if (!seen.has(key)) seen.set(key, { type: r.type, value: r.value, normalized });
+  }
+  return [...seen.values()];
+}
+
+/** Même référence et même marque = même pièce. Une référence OEM peut exister chez plusieurs marques. */
+export function findDuplicate(tx: Tx, brand: string, refs: { normalized: string }[], exceptId?: number) {
+  if (!refs.length) return Promise.resolve(null);
+  return tx.product.findFirst({
+    where: {
+      id: exceptId ? { not: exceptId } : undefined,
+      archived: false,
+      brand: { equals: brand.replace(/[\\%_]/g, '\\$&'), mode: 'insensitive' },
+      references: { some: { normalized: { in: refs.map((r) => r.normalized) } } },
+    },
+  });
+}
+
+export const recordPrice = (tx: Tx, p: Product, userId: number) => tx.priceHistory.create({
+  data: {
+    productId: p.id, purchasePrice: p.purchasePrice, finalPurchasePrice: p.finalPurchasePrice,
+    salePrice: p.salePrice, userId,
+  },
+});
+
+@Controller('products')
+export class ProductsController {
+  constructor(private db: PrismaService, private events: EventsGateway) {}
+
+  @RequirePermission('STOCK_VIEW', 'STOCK_EDIT', 'SALES', 'PURCHASES')
+  @Get()
+  async list(@CurrentUser() me: User, @Query('q') q = '', @Query('page') p?: string) {
+    const rows = await this.db.product.findMany({
+      where: { archived: false, ...searchFilter(String(q)) },
+      include: { references: { orderBy: { id: 'asc' } } },
+      orderBy: [{ designation: 'asc' }, { id: 'asc' }],
+      ...page(p),
+    });
+    return paged(rows.map((r) => view(me, r)));
+  }
+
+  /** Compare les références d'une facture aux fiches existantes. */
+  @RequirePermission('PURCHASES')
+  @Post('match')
+  @HttpCode(200)
+  async match(@Body() dto: MatchDto, @CurrentUser() me: User) {
+    const wanted = [...new Set(dto.references.map(normRef).filter(Boolean))];
+    const rows = await this.db.product.findMany({
+      where: { archived: false, references: { some: { normalized: { in: wanted } } } },
+      include: { references: true },
+    });
+    return rows.map((r) => ({ ...view(me, r), matched: r.references.map((x) => x.normalized).filter((n) => wanted.includes(n)) }));
+  }
+
+  @RequirePermission('STOCK_EDIT')
+  @Post()
+  async create(@Body() dto: CreateProductDto, @CurrentUser() me: User) {
+    if (dto.purchasePrice !== undefined && !seesCosts(me)) throw new ForbiddenException("Vous ne pouvez pas saisir le prix d'achat.");
+    const refs = cleanReferences(dto.references);
+    const { references, quantity, purchasePrice = 0, ...data } = dto;
+    const product = await this.db.$transaction(async (tx) => {
+      await lockCatalog(tx);
+      const dup = await findDuplicate(tx, dto.brand, refs);
+      if (dup) throw new ConflictException(`Cette pièce existe déjà : « ${dup.designation} » (${dup.brand}).`);
+      const p = await tx.product.create({
+        data: {
+          ...data, quantity, purchasePrice, finalPurchasePrice: purchasePrice,
+          searchText: buildSearchText(dto, refs.map((r) => r.value)), references: { create: refs },
+        },
+        include: { references: true },
+      });
+      await recordPrice(tx, p, me.id);
+      if (quantity) {
+        await tx.stockMovement.create({
+          data: { productId: p.id, type: 'CORRECTION', quantity, quantityAfter: quantity, reason: 'Stock initial', userId: me.id },
+        });
+      }
+      await audit(tx, me.id, 'CREATE', 'product', p.id, { designation: p.designation, quantity });
+      return p;
+    });
+    this.events.changed('products');
+    return view(me, product);
+  }
+
+  @RequirePermission('STOCK_EDIT')
+  @Patch(':id')
+  async update(@Param('id', ParseIntPipe) id: number, @Body() dto: UpdateProductDto, @CurrentUser() me: User) {
+    const refs = cleanReferences(dto.references);
+    const { references, purchasePrice, ...data } = dto;
+    const product = await this.db.$transaction(async (tx) => {
+      await lockCatalog(tx);
+      await tx.$executeRaw`SELECT 1 FROM "Product" WHERE "id" = ${id} FOR UPDATE`;
+      const before = await tx.product.findUnique({ where: { id }, include: { references: true } });
+      if (!before) throw new NotFoundException('Pièce introuvable.');
+      const newCost = purchasePrice !== undefined && !before.purchasePrice.eq(purchasePrice);
+      if (newCost && !seesCosts(me)) throw new ForbiddenException("Vous ne pouvez pas modifier le prix d'achat.");
+      const dup = await findDuplicate(tx, dto.brand, refs, id);
+      if (dup) throw new ConflictException(`Une autre fiche utilise déjà cette référence : « ${dup.designation} » (${dup.brand}).`);
+      await tx.productReference.deleteMany({ where: { productId: id } });
+      const p = await tx.product.update({
+        where: { id },
+        data: {
+          ...data,
+          // Prix d'achat corrigé à la main : la part de transport connue est conservée
+          ...(newCost && {
+            purchasePrice, finalPurchasePrice: D(purchasePrice).add(before.finalPurchasePrice.sub(before.purchasePrice)),
+          }),
+          searchText: buildSearchText(dto, refs.map((r) => r.value)), references: { create: refs },
+        },
+        include: { references: { orderBy: { id: 'asc' } } },
+      });
+      if (newCost || !before.salePrice.eq(p.salePrice)) await recordPrice(tx, p, me.id);
+      const snap = (x: typeof p) => ({
+        designation: x.designation, brand: x.brand, compatibleVehicles: x.compatibleVehicles, location: x.location,
+        purchasePrice: x.purchasePrice, salePrice: x.salePrice, references: x.references.map((r) => r.value),
+      });
+      await audit(tx, me.id, 'UPDATE', 'product', id, { before: snap(before), after: snap(p) });
+      return p;
+    });
+    this.events.changed('products');
+    return view(me, product);
+  }
+
+  @RequirePermission('STOCK_EDIT')
+  @Post(':id/correction')
+  @HttpCode(200)
+  async correct(@Param('id', ParseIntPipe) id: number, @Body() dto: CorrectStockDto, @CurrentUser() me: User) {
+    await this.db.$transaction(async (tx) => {
+      // La quantité affichée doit encore être la bonne : une vente a pu avoir lieu entre-temps.
+      const { count } = await tx.product.updateMany({
+        where: { id, quantity: dto.expected }, data: { quantity: dto.quantity },
+      });
+      if (!count) throw new ConflictException('Le stock a changé entre-temps. Vérifiez la quantité et recommencez.');
+      await tx.stockMovement.create({
+        data: {
+          productId: id, type: 'CORRECTION', quantity: dto.quantity - dto.expected, quantityAfter: dto.quantity,
+          reason: dto.reason, userId: me.id,
+        },
+      });
+      await audit(tx, me.id, 'CORRECT_STOCK', 'product', id, dto);
+    });
+    this.events.changed('products');
+  }
+
+  @RequirePermission('STOCK_VIEW', 'STOCK_EDIT')
+  @Get(':id/history')
+  async history(@Param('id', ParseIntPipe) id: number, @CurrentUser() me: User) {
+    const costs = seesCosts(me);
+    const [purchases, sales, movements, prices] = await Promise.all([
+      this.db.purchaseLine.findMany({
+        where: { productId: id }, orderBy: { id: 'desc' }, include: { purchase: { include: { supplier: true } } },
+      }),
+      this.db.saleLine.findMany({
+        where: { productId: id }, orderBy: { id: 'desc' },
+        include: { sale: { include: { client: true } }, returnLines: true },
+      }),
+      this.db.stockMovement.findMany({ where: { productId: id }, orderBy: { id: 'desc' }, include: { user: true } }),
+      this.db.priceHistory.findMany({ where: { productId: id }, orderBy: { id: 'desc' }, include: { user: true } }),
+    ]);
+    return {
+      purchases: purchases.map((l) => ({
+        id: l.id, supplier: l.purchase.supplier.name, date: l.purchase.date, quantity: l.quantity,
+        ...(costs && { unitPrice: l.unitPrice, finalUnitPrice: l.finalUnitPrice }),
+      })),
+      sales: sales.map((l) => ({
+        id: l.id, client: l.sale.client.name, invoiceNo: l.sale.invoiceNo, date: l.sale.date, quantity: l.quantity,
+        returned: l.returnLines.reduce((a, r) => a + r.quantity, 0), unitPrice: l.unitPrice,
+      })),
+      movements: movements.map((m) => ({
+        id: String(m.id), type: m.type, date: m.createdAt, quantity: m.quantity, quantityAfter: m.quantityAfter,
+        reason: m.reason, user: m.user.fullName,
+      })),
+      prices: prices.map((p) => ({
+        id: p.id, date: p.createdAt, user: p.user.fullName, salePrice: p.salePrice,
+        ...(costs && { purchasePrice: p.purchasePrice, finalPurchasePrice: p.finalPurchasePrice }),
+      })),
+    };
+  }
+}

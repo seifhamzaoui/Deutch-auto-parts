@@ -9,7 +9,10 @@ import { io, type Socket } from 'socket.io-client';
 
 const ORIGIN = 'app://deutsch';
 const WEB = app.isPackaged ? join(process.resourcesPath, 'web') : resolve(__dirname, '../../web/dist');
-const CSP = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'";
+const CSP = [
+  "default-src 'self'", "script-src 'self' 'wasm-unsafe-eval'", "worker-src 'self' blob:", "connect-src 'self' data: blob:",
+  "style-src 'self' 'unsafe-inline'", "font-src 'self' data: blob:", "img-src 'self' data: blob:", "object-src 'none'",
+].join('; ');
 let win: BrowserWindow | null = null;
 let socket: Socket | null = null;
 

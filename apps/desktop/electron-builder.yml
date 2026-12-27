@@ -20,8 +20,8 @@ nsis:
   allowToChangeInstallationDirectory: true
   artifactName: DeutschAutoParts-Setup-${version}.exe
   language: "1036"
-# Dépôt PUBLIC contenant uniquement les installateurs. À remplacer avant la première publication.
+# Ce dépôt doit rester public : les PC y téléchargent les mises à jour sans compte GitHub.
 publish:
   provider: github
-  owner: A-CONFIGURER
-  repo: deutsch-auto-parts-releases
+  owner: seifhamzaoui
+  repo: Deutch-auto-parts
