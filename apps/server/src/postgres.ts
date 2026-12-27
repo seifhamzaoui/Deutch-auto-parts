@@ -1,12 +1,29 @@
 import { execFile, spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import {
+  existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync,
+} from 'node:fs';
+import { createServer } from 'node:net';
+import { basename, dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import { Client } from 'pg';
 
 const exec = promisify(execFile);
 const DATABASE = 'deutsch';
+
+const canListen = (port: number, host: string) => new Promise<boolean>((ok) => {
+  const s = createServer();
+  s.once('error', () => ok(false));
+  s.listen({ port, host, exclusive: true }, () => s.close(() => ok(true)));
+});
+
+/** Premier port libre : celui prévu peut être pris par un autre logiciel ou réservé par Windows. */
+async function freePort(from: number) {
+  for (let port = from; port < from + 100; port++) {
+    if ((await canListen(port, '127.0.0.1')) && (await canListen(port, '0.0.0.0'))) return port;
+  }
+  throw new Error(`PostgreSQL : aucun port libre entre ${from} et ${from + 99}.`);
+}
 
 /** PostgreSQL fourni avec le logiciel : aucune installation séparée. Accessible uniquement depuis ce PC. */
 export class LocalPostgres {
@@ -28,6 +45,7 @@ export class LocalPostgres {
       writeFileSync(secret, randomBytes(24).toString('hex'), { mode: 0o600 });
     }
     this.password = readFileSync(secret, 'utf8').trim();
+    this.useAsciiPath();
 
     if (!existsSync(this.data)) {
       // Préparé à part puis renommé : une coupure pendant l'initialisation ne laisse pas une base à moitié créée.
@@ -38,9 +56,22 @@ export class LocalPostgres {
       ], { windowsHide: true });
       renameSync(tmp, this.data);
     }
-    // Déjà démarré (redémarrage du serveur seul) : on le réutilise.
-    if (!(await this.reachable())) await this.pgCtl('start', '-l', join(this.dir, 'postgres.log'),
-      '-o', `-p ${this.port} -c listen_addresses=127.0.0.1 -c lc_messages=C`);
+    // Déjà démarré (redémarrage du serveur seul) : on le réutilise, sur le port qu'il occupe.
+    const wanted = this.port;
+    const running = this.runningPort();
+    if (running) this.port = running;
+    if (!running || !(await this.reachable())) {
+      for (let attempt = 1; ; attempt++) {
+        this.port = await freePort(wanted);
+        try {
+          await this.pgCtl('start', '-l', this.log, '-o', `-p ${this.port} -c listen_addresses=127.0.0.1 -c lc_messages=C`);
+          break;
+        } catch (e) {
+          // Port pris par un autre programme entre la vérification et le démarrage : on en choisit un autre.
+          if (attempt === 3 || (await canListen(this.port, '127.0.0.1'))) throw e;
+        }
+      }
+    }
 
     const admin = new Client({ connectionString: this.url('postgres') });
     await admin.connect();
@@ -55,6 +86,26 @@ export class LocalPostgres {
 
   stop() {
     return this.pgCtl('stop', '-m', 'fast');
+  }
+
+  private get log() { return join(this.dir, 'postgres.log'); }
+
+  /** Port noté par PostgreSQL dans son fichier de verrou (4e ligne). */
+  private runningPort() {
+    try {
+      return Number(readFileSync(join(this.data, 'postmaster.pid'), 'utf8').split('\n')[3]) || null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** PostgreSQL ne démarre pas depuis un dossier accentué (« C:\\Users\\Séif ») : on y accède par un lien sans accent. */
+  private useAsciiPath() {
+    if (process.platform !== 'win32' || /^[\x20-\x7e]*$/.test(this.binDir)) return;
+    const link = join(this.dir, 'pgsql');
+    if (lstatSync(link, { throwIfNoEntry: false })?.isSymbolicLink()) rmSync(link);
+    symlinkSync(dirname(this.binDir), link, 'junction');
+    this.binDir = join(link, basename(this.binDir));
   }
 
   private async reachable() {
@@ -73,14 +124,27 @@ export class LocalPostgres {
 
   /** pg_ctl retire les droits administrateur au serveur, que PostgreSQL refuse sinon. */
   private pgCtl(...args: string[]) {
+    const before = this.readLog().length;
     return new Promise<void>((ok, ko) => {
-      const p = spawn(this.bin('pg_ctl'), [args[0], '-D', this.data, '-w', '-t', '60', ...args.slice(1)], {
+      const p = spawn(this.bin('pg_ctl'), [args[0], '-D', this.data, '-w', '-t', '180', ...args.slice(1)], {
         stdio: 'ignore', windowsHide: true,
       });
       p.once('error', ko);
       p.once('exit', (code) =>
-        code === 0 ? ok() : ko(new Error(`PostgreSQL : échec de « ${args[0]} ». Voir ${join(this.dir, 'postgres.log')}`)));
+        code === 0 ? ok() : ko(new Error([
+          `PostgreSQL : échec de « ${args[0]} » (code ${code}).`,
+          this.readLog().slice(before).trim().slice(-800),
+          `Détails : ${this.log}`,
+        ].filter(Boolean).join('\n'))));
     });
+  }
+
+  private readLog() {
+    try {
+      return readFileSync(this.log, 'latin1');
+    } catch {
+      return '';
+    }
   }
 }
 

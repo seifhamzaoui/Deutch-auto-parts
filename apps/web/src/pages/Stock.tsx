@@ -2,8 +2,11 @@ import { Clock, Plus, Trash2 } from 'lucide-react';
 import { useRef, useState } from 'react';
 import { api } from '../api';
 import { can, dateTime, money, num, parseAmount, useApp, useData, useDebounced, useList, type Money, type Page, type Product, type Reference } from '../lib';
+import { fromLines, toLines, VehicleInput, VehicleList, VehicleOptions } from '../vehicles';
 import { Dialog, ErrorText, Field, Heading, Pager, Search, Table, Title, useSubmit } from '../ui';
 
+const RefList = ({ product: p, type }: { product: Product; type: Reference['type'] }) =>
+  <ul className="min-w-28">{p.references.filter((r) => r.type === type).map((r) => <li key={r.value}>{r.value}</li>)}</ul>;
 const refs = (p: Product) => p.references.map((r) => r.value).join(', ');
 
 export function Stock() {
@@ -28,15 +31,16 @@ export function Stock() {
               {editor ? <button className="link font-medium" onClick={() => setEdit(p)}>{p.designation}</button> : <span className="font-medium">{p.designation}</span>}
               {sees && <button aria-label={`Historique de ${p.designation}`} title="Historique" className="mt-1 text-slate-500 hover:text-brand" onClick={() => setHistory(p)}><Clock size={16} /></button>}
             </span>
-            <span className="text-sm text-slate-600">{p.compatibleVehicles}</span>
           </div>) },
+        { head: 'Voitures compatibles', cell: (p) => <VehicleList value={p.compatibleVehicles} /> },
+        { head: 'Référence OEM', cell: (p) => <RefList product={p} type="OEM" /> },
+        { head: 'Référence de marque', cell: (p) => <RefList product={p} type="MANUFACTURER" /> },
         { head: 'Marque', cell: (p) => p.brand },
         { head: 'Quantité', num: true, cell: (p) => editor
           ? <button className={`link tabular-nums ${p.quantity ? '' : 'text-red-700'}`} title="Corriger la quantité" onClick={() => setFix(p)}>{p.quantity}</button>
           : <span className={p.quantity ? '' : 'text-red-700'}>{p.quantity}</span> },
-        { head: 'Emplacement', cell: (p) => p.location },
-        { head: 'Prix de vente', num: true, cell: (p) => <strong>{money(p.salePrice)}</strong> },
-        { head: 'Références', cell: (p) => <div className="min-w-40 text-sm">{refs(p)}</div> },
+        { head: 'Prix', num: true, cell: (p) => <strong>{money(p.salePrice)}</strong> },
+        { head: 'Rayonnage', cell: (p) => p.location },
         ...(costs ? [
           { head: "Prix d'achat", num: true, cell: (p: Product) => money(p.purchasePrice) },
           { head: 'Achat final', num: true, cell: (p: Product) => money(p.finalPurchasePrice) }] : []),
@@ -57,7 +61,7 @@ export function References({ value, onChange }: { value: Reference[]; onChange: 
       {value.map((r, i) => (
         <div key={i} className="flex gap-2">
           <select aria-label="Type de référence" className="input-sm w-auto!" value={r.type} onChange={(e) => set(i, { type: e.target.value as Reference['type'] })}>
-            <option value="OEM">OEM</option><option value="MANUFACTURER">Fabricant</option>
+            <option value="OEM">OEM</option><option value="MANUFACTURER">Marque</option>
           </select>
           <input aria-label="Référence" className="input-sm" maxLength={80} value={r.value} onChange={(e) => set(i, { value: e.target.value })} />
           <button type="button" aria-label="Supprimer la référence" className="px-1 text-slate-500 hover:text-red-700" onClick={() => onChange(value.filter((_, k) => k !== i))}><Trash2 size={18} /></button>
@@ -70,9 +74,10 @@ export function References({ value, onChange }: { value: Reference[]; onChange: 
 
 function ProductForm({ product: p, costs, onClose, onSaved }: { product: Product | null; costs: boolean; onClose: () => void; onSaved: () => void }) {
   const [references, setRefs] = useState<Reference[]>(p?.references ?? [{ type: 'OEM', value: '' }, { type: 'MANUFACTURER', value: '' }]);
+  const [vehicles, setVehicles] = useState(toLines(p?.compatibleVehicles ?? ''));
   const { busy, error, onSubmit } = useSubmit(async (d) => {
     const body = {
-      designation: d.get('designation'), brand: d.get('brand'), compatibleVehicles: d.get('compatibleVehicles'), location: d.get('location'),
+      designation: d.get('designation'), brand: d.get('brand'), compatibleVehicles: fromLines(vehicles), location: d.get('location'),
       salePrice: parseAmount(String(d.get('salePrice'))), references: references.filter((r) => r.value.trim()),
       ...(costs && { purchasePrice: parseAmount(String(d.get('purchasePrice'))) }),
     };
@@ -83,15 +88,16 @@ function ProductForm({ product: p, costs, onClose, onSaved }: { product: Product
     <Dialog title={p ? 'Modifier la pièce' : 'Nouvelle pièce'} onClose={onClose}>
       <form onSubmit={onSubmit} className="space-y-4">
         <Field label="Désignation" name="designation" defaultValue={p?.designation} maxLength={200} required />
-        <Field label="Véhicules compatibles" name="compatibleVehicles" defaultValue={p?.compatibleVehicles} placeholder="Modèles et motorisations" />
+        <div><div className="mb-1 text-sm font-medium">Voitures compatibles</div>
+          <VehicleOptions /><VehicleInput label="Voitures compatibles" value={vehicles} onChange={setVehicles} /></div>
+        <References value={references} onChange={setRefs} />
         <div className="grid gap-4 sm:grid-cols-2">
           <Field label="Marque" name="brand" defaultValue={p?.brand} />
-          <Field label="Emplacement" name="location" defaultValue={p?.location} placeholder="Rayon A - Étagère 2" />
+          <Field label="Rayonnage" name="location" defaultValue={p?.location} placeholder="Rayon A - Étagère 2" />
           {costs && <Field label="Prix d'achat (DA)" name="purchasePrice" inputMode="decimal" defaultValue={p ? num(p.purchasePrice) : ''} />}
           <Field label="Prix de vente (DA)" name="salePrice" inputMode="decimal" defaultValue={p ? num(p.salePrice) : ''} required />
           {!p && <Field label="Quantité initiale" name="quantity" type="number" min={0} step={1} defaultValue={0} required />}
         </div>
-        <References value={references} onChange={setRefs} />
         <ErrorText>{error}</ErrorText>
         <div className="flex justify-end gap-2">
           <button type="button" className="btn-secondary" onClick={onClose}>Annuler</button>

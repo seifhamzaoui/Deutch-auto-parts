@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { api, ApiError, desktop, getToken, isOlder, setOnExpired, setToken, subscribe, type Info, type User } from './api';
 import { AppContext } from './lib';
 import { ChooseRole, Login, ServerAddress, Setup } from './pages/Auth';
+import { Updates } from './pages/Updates';
 import { Shell } from './Shell';
 import { CenterCard, ErrorText } from './ui';
 
@@ -78,13 +79,7 @@ export function App() {
     return <ChooseRole onSaved={() => { setView('loading'); void start(); }} onJoin={() => setView('server')} />;
   }
   if (view === 'server') return <ServerAddress current={server} onSaved={() => { setView('loading'); void start(); }} />;
-  if (view === 'outdated') {
-    return (
-      <CenterCard title="Mise à jour nécessaire">
-        <p>Cette version n'est plus compatible avec le serveur. La mise à jour se télécharge si Internet est disponible ; le logiciel proposera ensuite de redémarrer.</p>
-      </CenterCard>
-    );
-  }
+  if (view === 'outdated') return <main className="p-8"><Updates /></main>;
   if (view === 'offline') {
     return (
       <CenterCard title="Serveur injoignable">

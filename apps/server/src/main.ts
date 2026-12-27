@@ -52,7 +52,12 @@ async function main() {
     process.send?.({ type: 'ready' });
   } catch (e) {
     console.error(e);
-    process.send?.({ type: 'error', message: (e as Error).message });
+    const { code, message } = e as NodeJS.ErrnoException;
+    const portTaken = (code === 'EADDRINUSE' || code === 'EACCES') && message.startsWith('listen');
+    process.send?.({
+      type: 'error',
+      message: portTaken ? `Le port ${process.env.PORT ?? 3000} est déjà utilisé par un autre logiciel de ce PC. Fermez-le puis réessayez.` : message,
+    });
     await stop(1);
   }
 }

@@ -25,8 +25,10 @@ for (const p of ['@node-rs/argon2', '@node-rs/argon2-win32-x64-msvc']) {
 cpSync(join(modules, '.prisma/client/query_engine-windows.dll.node'), join(server, 'query_engine-windows.dll.node'));
 cpSync(join(serverDir, 'prisma/migrations'), join(server, 'migrations'), { recursive: true });
 cpSync(pgNative, join(out, 'pgsql'), { recursive: true });
-// Runtime Visual C++ requis par PostgreSQL et absent de certains PC neufs
+// Runtime Visual C++ requis par PostgreSQL et argon2, absent des PC neufs : Windows le cherche à côté de chaque module
 for (const dll of ['vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dll']) {
-  cpSync(join(process.env.SystemRoot, 'System32', dll), join(out, 'pgsql/bin', dll));
+  for (const dir of ['pgsql/bin', 'server/deps/@node-rs/argon2-win32-x64-msvc']) {
+    cpSync(join(process.env.SystemRoot, 'System32', dll), join(out, dir, dll));
+  }
 }
 console.log('Serveur et PostgreSQL prêts dans apps/desktop/bundle');

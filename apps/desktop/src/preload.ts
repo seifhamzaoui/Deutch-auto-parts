@@ -5,6 +5,14 @@ contextBridge.exposeInMainWorld('desktop', {
   getServer: () => ipcRenderer.invoke('server:get'),
   setServer: (url: string) => ipcRenderer.invoke('server:set', url),
   startLocalServer: () => ipcRenderer.invoke('server:start-local'),
+  getUpdate: () => ipcRenderer.invoke('update:get'),
+  checkUpdate: () => ipcRenderer.send('update:check'),
+  installUpdate: () => ipcRenderer.send('update:install'),
+  onUpdate: (cb: (state: unknown) => void) => {
+    const listener = (_: IpcRendererEvent, state: unknown) => cb(state);
+    ipcRenderer.on('update', listener);
+    return () => { ipcRenderer.removeListener('update', listener); };
+  },
   connectEvents: (token: string | null) => ipcRenderer.send('events:connect', token),
   onEvent: (cb: (event: string, data?: unknown) => void) => {
     const listener = (_: IpcRendererEvent, event: string, data?: unknown) => cb(event, data);

@@ -11,7 +11,7 @@ export function Field({ label, ...props }: { label: string } & InputHTMLAttribut
 }
 
 export const ErrorText = ({ children }: { children?: ReactNode }) =>
-  children ? <p role="alert" className="rounded-md bg-red-50 px-3 py-2 text-sm text-red-700">{children}</p> : null;
+  children ? <p role="alert" className="rounded-md bg-red-50 px-3 py-2 text-sm break-words whitespace-pre-line text-red-700">{children}</p> : null;
 
 export function Brand() {
   return (

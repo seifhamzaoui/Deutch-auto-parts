@@ -8,13 +8,14 @@ export const openPdf = (data: ArrayBuffer) => pdfjs.getDocument({
   data, standardFontDataUrl: `${vendor}pdf/standard_fonts/`, cMapUrl: `${vendor}pdf/cmaps/`, cMapPacked: true, wasmUrl: `${vendor}pdf/wasm/`,
 }).promise;
 
+/** Le mode « print » continue même si la fenêtre est cachée ou réduite. */
 export async function renderPage(doc: pdfjs.PDFDocumentProxy, n: number, scale: number) {
   const page = await doc.getPage(n);
   const viewport = page.getViewport({ scale });
   const canvas = document.createElement('canvas');
   canvas.width = Math.ceil(viewport.width);
   canvas.height = Math.ceil(viewport.height);
-  await page.render({ canvas, viewport }).promise;
+  await page.render({ canvas, viewport, intent: 'print' }).promise;
   return canvas;
 }
 

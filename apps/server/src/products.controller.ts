@@ -66,6 +66,16 @@ export class ProductsController {
     return paged(rows.map((r) => view(me, r)));
   }
 
+  /** Voitures déjà saisies, proposées dans les listes. */
+  @RequirePermission('STOCK_EDIT', 'PURCHASES')
+  @Get('vehicles')
+  async vehicles() {
+    const rows = await this.db.product.findMany({
+      where: { archived: false, compatibleVehicles: { not: '' } }, distinct: ['compatibleVehicles'], select: { compatibleVehicles: true },
+    });
+    return [...new Set(rows.flatMap((r) => r.compatibleVehicles.split(/[,;\n]/)).map((v) => v.trim()).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'fr'));
+  }
+
   /** Compare les références d'une facture aux fiches existantes. */
   @RequirePermission('PURCHASES')
   @Post('match')

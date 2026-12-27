@@ -1,6 +1,6 @@
 {
   "name": "deutsch-auto-parts",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "workspaces": [
     "apps/*"
@@ -10,8 +10,9 @@
     "dev:desktop": "npm run bundle && npm run build -w @dap/web && npm run start -w @dap/desktop",
     "build": "npm run build -w @dap/server && npm run build -w @dap/web && npm run build -w @dap/desktop",
     "test": "node --test scripts/parser.test.mjs && node scripts/test.mjs",
+    "demo": "node scripts/demo.mjs",
     "bundle": "node scripts/bundle.mjs",
-    "test:bundle": "node scripts/test.mjs --bundle",
+    "test:bundle": "node --test scripts/newpc.test.mjs && node scripts/test.mjs --bundle",
     "dist": "npm run bundle && npm run build -w @dap/web && npm run dist -w @dap/desktop"
   },
   "devDependencies": {

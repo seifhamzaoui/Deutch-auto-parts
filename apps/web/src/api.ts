@@ -22,12 +22,20 @@ export type User = {
 };
 export type Info = { app: string; version: string; minClientVersion: string; needsSetup: boolean };
 
+export type UpdateState = {
+  status: 'unavailable' | 'idle' | 'checking' | 'none' | 'downloading' | 'ready' | 'error'; version?: string; percent?: number;
+};
+
 /** Fourni par le logiciel PC (apps/desktop/src/preload.ts), absent sur téléphone. */
 type Desktop = {
   version: string;
   getServer(): Promise<string | null>;
   setServer(url: string): Promise<{ ok: true } | { ok: false; error: string }>;
   startLocalServer(): Promise<{ ok: true } | { ok: false; error: string }>;
+  getUpdate(): Promise<UpdateState>;
+  checkUpdate(): void;
+  installUpdate(): void;
+  onUpdate(cb: (s: UpdateState) => void): () => void;
   connectEvents(token: string | null): void;
   onEvent(cb: (event: string, data?: unknown) => void): () => void;
 };

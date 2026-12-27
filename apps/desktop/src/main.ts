@@ -2,6 +2,7 @@ import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, net, protocol, 
 import { autoUpdater } from 'electron-updater';
 import { fork, type ChildProcess } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:net';
 import { networkInterfaces } from 'node:os';
 import { join, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -21,11 +22,14 @@ const configFile = () => join(app.getPath('userData'), 'config.json');
 let server: string | null = null;
 /** Vrai si ce PC héberge les données du magasin. */
 let isServer = false;
+/** Port du serveur : choisi une fois à la mise en service, car les autres postes enregistrent cette adresse. */
+let port = Number(process.env.DAP_PORT ?? 3000);
 function loadServer() {
   try {
     const config = JSON.parse(readFileSync(configFile(), 'utf8'));
     server = config.server ?? null;
     isServer = config.isServer === true;
+    if (isServer && server && !process.env.DAP_PORT) port = Number(new URL(server).port) || port;
   } catch {
     server = null; // premier lancement ou fichier illisible : l'adresse sera redemandée
   }
@@ -59,8 +63,6 @@ async function setServer(input: string) {
 
 // --- Serveur du magasin, inclus dans le logiciel et lancé seulement sur le PC choisi ---
 const RES = app.isPackaged ? process.resourcesPath : resolve(__dirname, '../bundle');
-const PORT = Number(process.env.DAP_PORT ?? 3000);
-const LOCAL = `http://127.0.0.1:${PORT}`;
 // Hors du dossier d'installation : conservé lors des mises à jour et d'une désinstallation.
 const DATA = process.env.DAP_DATA_DIR ?? join(process.env.ProgramData ?? app.getPath('appData'), 'DeutschAutoParts');
 let child: ChildProcess | null = null;
@@ -69,12 +71,13 @@ let quitting = false;
 let tray: Tray | null = null;
 
 function startServer(): Promise<void> {
+  if (quitting) return Promise.reject(new Error('Le logiciel se ferme.'));
   starting ??= new Promise<void>((ok, ko) => {
     mkdirSync(DATA, { recursive: true });
     const p = fork(join(RES, 'server/server.js'), [], {
       cwd: DATA, silent: true, windowsHide: true,
       env: {
-        ...process.env, ELECTRON_RUN_AS_NODE: '1', PORT: String(PORT), DAP_DATA_DIR: DATA,
+        ...process.env, ELECTRON_RUN_AS_NODE: '1', PORT: String(port), DAP_DATA_DIR: DATA,
         DAP_PG_BIN: join(RES, 'pgsql/bin'), DAP_MIGRATIONS: join(RES, 'server/migrations'), DAP_WEB: WEB,
         NODE_PATH: join(RES, 'server/deps'),
         PRISMA_QUERY_ENGINE_LIBRARY: join(RES, 'server/query_engine-windows.dll.node'),
@@ -108,10 +111,20 @@ async function stopServer() {
   });
 }
 
+const portFree = (p: number) => new Promise<boolean>((ok) => {
+  const s = createServer();
+  s.once('error', () => ok(false));
+  s.listen({ port: p, host: '0.0.0.0', exclusive: true }, () => s.close(() => ok(true)));
+});
+
 async function startLocalServer() {
   try {
+    if (!isServer && !child) {
+      const first = port;
+      while (port < first + 20 && !(await portFree(port))) port++;
+    }
     await startServer();
-    saveServer(LOCAL, true);
+    saveServer(`http://127.0.0.1:${port}`, true);
     enableServerMode();
     return { ok: true };
   } catch (e) {
@@ -139,7 +152,7 @@ function enableServerMode() {
 
 function showAddresses() {
   const urls = Object.values(networkInterfaces()).flat()
-    .filter((i) => i && i.family === 'IPv4' && !i.internal).map((i) => `http://${i!.address}:${PORT}`);
+    .filter((i) => i && i.family === 'IPv4' && !i.internal).map((i) => `http://${i!.address}:${port}`);
   void dialog.showMessageBox({
     type: 'info', title: 'Adresse du serveur', message: urls.join('\n') || 'Aucun réseau détecté.',
     detail: "Saisissez cette adresse sur les autres PC, ou ouvrez-la dans le navigateur d'un téléphone connecté au même réseau.",
@@ -220,20 +233,51 @@ function createWindow() {
 }
 
 // --- Mises à jour par GitHub Releases. Sans Internet, le logiciel continue normalement. ---
+type UpdateState = { status: 'unavailable' | 'idle' | 'checking' | 'none' | 'downloading' | 'ready' | 'error'; version?: string; percent?: number };
+let update: UpdateState = { status: 'unavailable' };
+function setUpdate(state: UpdateState) {
+  update = state;
+  if (win && !win.isDestroyed()) win.webContents.send('update', state);
+}
+function checkUpdates() {
+  if (['unavailable', 'checking', 'downloading', 'ready'].includes(update.status)) return;
+  autoUpdater.checkForUpdates().catch(() => {}); // l'échec est signalé par l'événement « error »
+}
+/** La base est arrêtée avant l'installation : ses fichiers font partie de ceux à remplacer. */
+async function installUpdate() {
+  if (update.status !== 'ready') return;
+  quitting = true;
+  await stopServer();
+  autoUpdater.quitAndInstall(true, true);
+}
+
 function startUpdates() {
-  if (!app.isPackaged) return;
-  autoUpdater.on('error', (e) => console.warn('Mise à jour impossible :', e.message));
+  const testConfig = process.env.DAP_UPDATE_CONFIG;
+  if (!app.isPackaged && !testConfig) return;
+  if (testConfig) {
+    autoUpdater.updateConfigPath = testConfig;
+    autoUpdater.forceDevUpdateConfig = true;
+  }
+  update = { status: 'idle' };
+  autoUpdater.on('checking-for-update', () => setUpdate({ status: 'checking' }));
+  autoUpdater.on('update-not-available', () => setUpdate({ status: 'none' }));
+  autoUpdater.on('update-available', (i) => setUpdate({ status: 'downloading', version: i.version, percent: 0 }));
+  autoUpdater.on('download-progress', (p) => setUpdate({ ...update, status: 'downloading', percent: Math.round(p.percent) }));
+  autoUpdater.on('error', (e) => {
+    console.warn('Mise à jour impossible :', e.message);
+    setUpdate({ status: 'error' });
+  });
   autoUpdater.on('update-downloaded', async ({ version }) => {
+    setUpdate({ status: 'ready', version });
     const { response } = await dialog.showMessageBox({
       type: 'info', title: 'Mise à jour', message: `La version ${version} est prête.`,
       detail: "Terminez votre saisie avant de redémarrer. Sinon, elle s'installera à la fermeture du logiciel.",
       buttons: ['Redémarrer maintenant', 'Plus tard'], defaultId: 1, cancelId: 1,
     });
-    if (response === 0) autoUpdater.quitAndInstall();
+    if (response === 0) await installUpdate();
   });
-  const check = () => { autoUpdater.checkForUpdates().catch(() => {}); };
-  check();
-  setInterval(check, 4 * 3600_000);
+  checkUpdates();
+  setInterval(checkUpdates, 4 * 3600_000);
 }
 
 if (!app.requestSingleInstanceLock()) {
@@ -254,6 +298,9 @@ if (!app.requestSingleInstanceLock()) {
     ipcMain.handle('server:get', () => server);
     ipcMain.handle('server:set', (_, url: unknown) => setServer(String(url)));
     ipcMain.handle('server:start-local', startLocalServer);
+    ipcMain.handle('update:get', () => update);
+    ipcMain.on('update:check', checkUpdates);
+    ipcMain.on('update:install', () => void installUpdate());
     ipcMain.on('events:connect', (_, token: string | null) => connectEvents(token));
     if (isServer) {
       enableServerMode();

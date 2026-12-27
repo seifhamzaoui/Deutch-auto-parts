@@ -1,10 +1,11 @@
 import { FileUp, Plus, Trash2 } from 'lucide-react';
 import { useRef, useState } from 'react';
-import { Link, useNavigate, useParams } from 'react-router-dom';
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { api } from '../api';
 import { cents, date, dateTime, money, normRef, num, parseAmount, useData, useList, uuid, type Money, type Product, type Reference } from '../lib';
-import { ErrorText, Field, Figures, Pager, Search, Table, Title } from '../ui';
-import { ProductPicker, References } from './Stock';
+import { ErrorText, Field, Figures, Heading, Pager, Search, Table, Title } from '../ui';
+import { fromLines, toLines, VehicleInput, VehicleList, VehicleOptions } from '../vehicles';
+import { ProductPicker } from './Stock';
 
 type Row = { id: number; date: string; supplier: string; supplierInvoice: string | null; user: string; transportTotal: Money; pieces: number; total: Money };
 export function Purchases() {
@@ -31,9 +32,12 @@ type Detail = {
 };
 export function PurchaseDetail() {
   const { data: d, error } = useData<Detail>(`/purchases/${useParams().id}`);
+  const isNew = useSearchParams()[0].has('nouveau');
   if (!d) return <><ErrorText>{error}</ErrorText>{!error && 'Chargement…'}</>;
   return (
     <section>
+      {isNew && <p role="status" className="mb-4 rounded-md bg-green-50 px-3 py-2 text-green-900">
+        Arrivage enregistré : {d.lines.reduce((n, l) => n + l.quantity, 0)} pièce(s) ajoutée(s) au stock. <Link className="link" to="/stock">Voir le stock</Link></p>}
       <Title>Achat du {date(d.date)}, {d.supplier}</Title>
       <p className="mb-4 text-slate-600">Enregistré par {d.user}{d.supplierInvoice && `. Facture fournisseur ${d.supplierInvoice}`}</p>
       <Figures items={[
@@ -60,7 +64,7 @@ const empty = (): Line => ({
 });
 /** Rattache une ligne à une fiche existante : seules les nouvelles références sont ajoutées. */
 const attach = (l: Line, p: Product): Line => ({
-  ...l, productId: p.id, known: p, choices: undefined, designation: p.designation, compatibleVehicles: p.compatibleVehicles, brand: p.brand,
+  ...l, productId: p.id, known: p, choices: undefined, designation: p.designation, compatibleVehicles: toLines(p.compatibleVehicles), brand: p.brand,
   references: [...p.references, ...l.references.filter((r) => r.value.trim() && !p.references.some((x) => normRef(x.value) === normRef(r.value)))],
   location: p.location, salePrice: l.salePrice || String(num(p.salePrice)), unitPrice: l.unitPrice || String(num(p.purchasePrice)),
 });
@@ -79,7 +83,7 @@ export function NewPurchase() {
   const [busy, setBusy] = useState(false);
   const requestId = useRef(uuid());
   const file = useRef<HTMLInputElement>(null);
-  const set = (key: string, v: Partial<Line>) => setLines((ls) => ls.map((l) => (l.key === key ? { ...l, ...v } : l)));
+  const set = (key: string, v: Partial<Line>) => { setError(''); setLines((ls) => ls.map((l) => (l.key === key ? { ...l, ...v } : l))); };
 
   const importPdf = async (f: File) => {
     setError(''); setNotice(''); setBusy(true);
@@ -117,17 +121,32 @@ export function NewPurchase() {
   const unit = eligible && total > 0 ? Math.floor(cents(total) * 100 / eligible + 1e-6) / 100 : 0;
   const pieces = lines.reduce((n, l) => n + parseAmount(l.unitPrice || '0') * (Number(l.quantity) || 0), 0);
 
+  const check = () => {
+    if (!supplier.trim()) return 'Indiquez le fournisseur en haut de la page.';
+    if (!(total >= 0)) return 'Montant du transport invalide.';
+    for (const [i, l] of lines.entries()) {
+      const at = `Ligne ${i + 1}${l.designation.trim() ? ` (${l.designation.trim()})` : ''} : `;
+      if (!l.designation.trim()) return `${at}indiquez la désignation.`;
+      if (!/^\d+$/.test(l.quantity) || Number(l.quantity) < 1) return `${at}la quantité doit être un nombre entier supérieur à 0.`;
+      if (!l.unitPrice.trim() || !(parseAmount(l.unitPrice) >= 0)) return `${at}indiquez le prix d'achat.`;
+      if (!l.salePrice.trim() || !(parseAmount(l.salePrice) >= 0)) return `${at}indiquez le prix de vente.`;
+    }
+    return '';
+  };
+
   const save = async () => {
+    const problem = check();
+    if (problem) return setError(problem);
     setError(''); setBusy(true);
     try {
       const r = await api<{ id: number }>('POST', '/purchases', {
         requestId: requestId.current, supplier, supplierInvoice, transportTotal: total,
         lines: lines.map((l) => ({
-          productId: l.productId, designation: l.designation, compatibleVehicles: l.compatibleVehicles, brand: l.brand, location: l.location,
+          productId: l.productId, designation: l.designation, compatibleVehicles: fromLines(l.compatibleVehicles), brand: l.brand, location: l.location,
           references: l.references.filter((x) => x.value.trim()), quantity: Number(l.quantity), unitPrice: parseAmount(l.unitPrice), salePrice: parseAmount(l.salePrice),
         })),
       });
-      navigate(`/achats/${r.id}`, { replace: true });
+      navigate(`/achats/${r.id}?nouveau=1`, { replace: true });
     } catch (e) {
       setError((e as Error).message);
       setBusy(false);
@@ -148,42 +167,26 @@ export function NewPurchase() {
       {status && <p role="status" className="mb-4">{status}</p>}
       {notice && <p role="status" className="mb-4 rounded-md bg-green-50 px-3 py-2 text-green-900">{notice}</p>}
 
-      <ol className="mb-4 divide-y divide-slate-300 border-y border-slate-300">
-        {lines.map((l, i) => (
-          <li key={l.key} className={`space-y-3 py-5 ${l.check ? 'bg-amber-50' : ''}`}>
-            <div className="flex flex-wrap items-center gap-3">
-              <strong>{i + 1}. {l.known ? l.known.designation : l.designation || 'Pièce'}</strong>
-              <span className={`text-sm ${l.known ? 'text-accent' : 'text-slate-600'}`}>{l.known ? `Déjà en stock (${l.known.quantity})` : 'Nouvelle fiche'}</span>
-              {l.check && <span className="text-sm text-amber-900">Lecture incertaine : vérifiez cette ligne</span>}
-              {l.known && <button className="link text-sm" onClick={() => set(l.key, { productId: undefined, known: undefined })}>Créer plutôt une nouvelle fiche</button>}
-              <button aria-label={`Supprimer la ligne ${i + 1}`} className="ml-auto text-slate-500 hover:text-red-700" onClick={() => setLines(lines.filter((x) => x.key !== l.key))}><Trash2 size={18} /></button>
-            </div>
-            {l.choices && (
-              <div className="text-sm">Cette référence existe déjà. Même pièce ?{' '}
-                {l.choices.map((p) => <button key={p.id} className="link mr-3" onClick={() => setLines((ls) => ls.map((x) => (x.key === l.key ? attach(x, p) : x)))}>{p.designation} {p.brand}</button>)}
-              </div>
-            )}
-            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-              {!l.known && <>
-                <Field label="Désignation" value={l.designation} onChange={(e) => set(l.key, { designation: e.target.value })} />
-                <Field label="Véhicules compatibles" value={l.compatibleVehicles} onChange={(e) => set(l.key, { compatibleVehicles: e.target.value })} />
-                <Field label="Marque" value={l.brand} onChange={(e) => set(l.key, { brand: e.target.value })} />
-              </>}
-              <Field label="Emplacement" value={l.location} onChange={(e) => set(l.key, { location: e.target.value })} />
-              <Field label="Quantité" type="number" min={1} step={1} value={l.quantity} onChange={(e) => set(l.key, { quantity: e.target.value, check: false })} />
-              <Field label="Prix d'achat unitaire (DA)" inputMode="decimal" value={l.unitPrice} onChange={(e) => set(l.key, { unitPrice: e.target.value, check: false })} />
-              <Field label="Prix de vente unitaire (DA)" inputMode="decimal" value={l.salePrice} onChange={(e) => set(l.key, { salePrice: e.target.value })} />
-              <div className="self-end pb-2 text-sm text-slate-600">
-                Achat final : <strong className="text-slate-800">{money(parseAmount(l.unitPrice) + (parseAmount(l.unitPrice) > 600 ? unit : 0) || 0)}</strong>
-              </div>
-            </div>
-            <div className="max-w-xl"><References value={l.references} onChange={(references) => set(l.key, { references })} /></div>
-          </li>
-        ))}
-      </ol>
-      <div className="mb-8 space-y-2">
-        <ProductPicker allowEmpty placeholder="Ajouter une pièce déjà en stock" onPick={(p) => setLines([...lines, attach({ ...empty(), references: [] }, p)])} />
+      <Heading>Pièces de l'arrivage</Heading>
+      <VehicleOptions />
+      {lines.length > 0 ? (
+        <div className="overflow-x-auto">
+          <table className="table">
+            <thead>
+              <tr>{['N°', 'Désignation', 'Voitures compatibles', 'Référence OEM', 'Référence de marque', 'Marque', 'Quantité', "Prix d'achat", 'Prix de vente', 'Rayonnage', 'Achat final', ''].map((h) => (
+                <th key={h} className="px-1.5!">{h}</th>))}</tr>
+            </thead>
+            <tbody>
+              {lines.map((l, i) => <LineRow key={l.key} line={l} n={i + 1} unit={unit} set={(v) => set(l.key, v)}
+                attachTo={(p) => setLines((ls) => ls.map((x) => (x.key === l.key ? attach(x, p) : x)))}
+                remove={() => setLines((ls) => ls.filter((x) => x.key !== l.key))} />)}
+            </tbody>
+          </table>
+        </div>
+      ) : <p className="py-2 text-slate-600">Ajoutez une nouvelle pièce, une pièce déjà en stock, ou importez une facture.</p>}
+      <div className="mb-8 mt-4 flex flex-wrap items-start gap-3">
         <button className="btn-secondary" onClick={() => setLines([...lines, empty()])}><Plus size={18} /> Ajouter une nouvelle pièce</button>
+        <div className="min-w-72 flex-1"><ProductPicker allowEmpty placeholder="Ajouter une pièce déjà en stock" onPick={(p) => setLines([...lines, attach({ ...empty(), references: [] }, p)])} /></div>
       </div>
 
       <fieldset className="mb-6">
@@ -201,9 +204,65 @@ export function NewPurchase() {
           </div>
         )}
       </fieldset>
-      <Figures items={[{ label: 'Total des pièces', value: money(pieces || 0), strong: true }, { label: 'Total avec transport', value: money((pieces || 0) + (total || 0)) }]} />
-      <ErrorText>{error}</ErrorText>
-      <button className="btn-primary mt-4" disabled={busy || !lines.length} onClick={() => void save()}>Valider l'arrivage</button>
+      {/* Toujours visible : tant que l'arrivage n'est pas validé, rien n'entre en stock */}
+      <div className="sticky bottom-0 -mx-4 space-y-3 border-t border-slate-300 bg-white px-4 py-3 md:-mx-8 md:px-8">
+        <ErrorText>{error}</ErrorText>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            Total : <strong>{money((pieces || 0) + (total || 0))}</strong>
+            {lines.length > 0 && <p className="text-sm text-amber-900">{lines.length} pièce(s) en attente, pas encore dans le stock.</p>}
+          </div>
+          <button className="btn-primary" disabled={busy || !lines.length} onClick={() => void save()}>Valider et ajouter au stock</button>
+        </div>
+      </div>
     </section>
+  );
+}
+
+const cell = 'px-1.5! align-top';
+function LineRow({ line: l, n, unit, set, attachTo, remove }: {
+  line: Line; n: number; unit: number; set: (v: Partial<Line>) => void; attachTo: (p: Product) => void; remove: () => void;
+}) {
+  const price = parseAmount(l.unitPrice);
+  const input = (label: string, key: 'designation' | 'brand' | 'quantity' | 'unitPrice' | 'salePrice' | 'location', width: string, more = {}) => (
+    <input aria-label={`${label}, ligne ${n}`} className={`input-sm ${width}`} value={l[key]} {...more}
+      onChange={(e) => set({ [key]: e.target.value, ...(key === 'quantity' || key === 'unitPrice' ? { check: false } : {}) })} />
+  );
+  return (
+    <tr className={l.check ? 'bg-amber-50' : ''}>
+      <td className={`${cell} pt-4!`}>{n}</td>
+      <td className={cell}>
+        {l.known ? <div className="w-48 pt-1.5 font-medium">{l.designation}</div> : input('Désignation', 'designation', 'w-48!', { maxLength: 200, autoFocus: !l.designation })}
+        <div className={`mt-1 text-sm ${l.known ? 'text-green-800' : 'text-slate-600'}`}>{l.known ? `Déjà en stock : ${l.known.quantity}` : 'Nouvelle fiche'}</div>
+        {l.check && <div className="text-sm text-amber-900">Lecture incertaine : à vérifier</div>}
+        {l.known && <button className="link text-sm" onClick={() => set({ productId: undefined, known: undefined })}>Créer une nouvelle fiche</button>}
+        {l.choices && <div className="w-48 text-sm">Référence déjà connue. Même pièce ?{l.choices.map((p) => (
+          <button key={p.id} className="link block" onClick={() => attachTo(p)}>{p.designation} {p.brand}</button>))}</div>}
+      </td>
+      <td className={cell}><div className="w-48">{l.known ? <div className="pt-1.5"><VehicleList value={l.compatibleVehicles} /></div>
+        : <VehicleInput label={`Voitures compatibles, ligne ${n}`} value={l.compatibleVehicles} onChange={(compatibleVehicles) => set({ compatibleVehicles })} />}</div></td>
+      {(['OEM', 'MANUFACTURER'] as const).map((type) => <td key={type} className={cell}><RefCell line={l} n={n} type={type} set={set} /></td>)}
+      <td className={cell}>{l.known ? <div className="w-28 pt-1.5">{l.brand}</div> : input('Marque', 'brand', 'w-28!')}</td>
+      <td className={cell}>{input('Quantité', 'quantity', 'w-20!', { type: 'number', min: 1, step: 1 })}</td>
+      <td className={cell}>{input("Prix d'achat", 'unitPrice', 'w-28!', { inputMode: 'decimal' })}</td>
+      <td className={cell}>{input('Prix de vente', 'salePrice', 'w-28!', { inputMode: 'decimal' })}</td>
+      <td className={cell}>{input('Rayonnage', 'location', 'w-36!')}</td>
+      <td className={`${cell} num pt-4!`}><strong>{money(price + (price > 600 ? unit : 0) || 0)}</strong></td>
+      <td className={`${cell} pt-4!`}><button aria-label={`Supprimer la ligne ${n}`} title="Supprimer" className="text-slate-500 hover:text-red-700" onClick={remove}><Trash2 size={18} /></button></td>
+    </tr>
+  );
+}
+
+/** Références d'un type, l'une sous l'autre. Celles de la fiche existante sont affichées sans être modifiables. */
+function RefCell({ line: l, n, type, set }: { line: Line; n: number; type: Reference['type']; set: (v: Partial<Line>) => void }) {
+  const label = type === 'OEM' ? 'Référence OEM' : 'Référence de marque';
+  return (
+    <div className="w-36 space-y-1">
+      {l.references.map((r, i) => r.type !== type ? null : l.known?.references.some((k) => k.type === type && k.value === r.value)
+        ? <div key={i} className="pt-1.5 text-sm">{r.value}</div>
+        : <input key={i} aria-label={`${label}, ligne ${n}`} className="input-sm" maxLength={80} value={r.value}
+            onChange={(e) => set({ references: l.references.map((x, k) => (k === i ? { ...x, value: e.target.value } : x)) })} />)}
+      <button className="link text-sm" onClick={() => set({ references: [...l.references, { type, value: '' }] })}>+ Ajouter</button>
+    </div>
   );
 }

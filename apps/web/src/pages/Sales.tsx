@@ -224,7 +224,7 @@ export function Vehicle() {
       {vin.length >= 4 && <Table rows={rows} empty="Aucune pièce vendue pour ce véhicule." columns={[
         { head: 'Date', cell: (l) => date(l.sale.date) }, { head: 'Client', cell: (l) => l.sale.client.name },
         { head: 'Véhicule', cell: (l) => <>{l.sale.plate}<span className="block text-sm text-slate-600">{l.sale.vin}</span></> },
-        { head: 'Désignation', cell: (l) => l.designation }, { head: 'Réf. OEM', cell: (l) => l.oem.join(', ') }, { head: 'Réf. fabricant', cell: (l) => l.manufacturer.join(', ') },
+        { head: 'Désignation', cell: (l) => l.designation }, { head: 'Réf. OEM', cell: (l) => l.oem.join(', ') }, { head: 'Réf. de marque', cell: (l) => l.manufacturer.join(', ') },
         { head: 'Quantité', num: true, cell: (l) => l.quantity }, { head: 'Prix', num: true, cell: (l) => money(l.unitPrice) },
         { head: 'Observation', cell: (l) => l.sale.observation }, { head: 'Facture', cell: (l) => <Link className="link" to={`/factures/${l.sale.id}`}>{l.sale.invoiceNo}</Link> },
       ]} />}

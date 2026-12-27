@@ -1,6 +1,6 @@
 import {
   BarChart3, BookOpen, Car, CreditCard, FileText, History, KeyRound, LayoutDashboard, LogOut, Menu,
-  Package, Settings, ShoppingCart, Truck, UserCog, Users as UsersIcon, X, type LucideIcon,
+  Package, RefreshCw, Settings, ShoppingCart, Truck, UserCog, Users as UsersIcon, X, type LucideIcon,
 } from 'lucide-react';
 import { useState } from 'react';
 import { Navigate, NavLink, Route, Routes } from 'react-router-dom';
@@ -14,6 +14,7 @@ import { NewPurchase, PurchaseDetail, Purchases } from './pages/Purchases';
 import { InvoiceDetail, Invoices, NewSale, Vehicle } from './pages/Sales';
 import { Settings as SettingsPage } from './pages/Settings';
 import { Stock } from './pages/Stock';
+import { Updates, useUpdate } from './pages/Updates';
 import { Users } from './pages/Users';
 import { Brand } from './ui';
 
@@ -38,6 +39,7 @@ type Props = { user: User; online: boolean; revision: number; onLogout: () => vo
 
 export function Shell({ user, online, revision, onLogout }: Props) {
   const [open, setOpen] = useState(false);
+  const update = useUpdate();
   const owner = user.role === 'OWNER';
   const items = MENU.filter((i) => owner || (!i.ownerOnly && (!i.permission || can(user, ...i.permission))));
   const row = 'flex w-full items-center gap-3 rounded-md px-3 py-2 text-left';
@@ -62,6 +64,10 @@ export function Shell({ user, online, revision, onLogout }: Props) {
         </nav>
         <div className="mt-4 space-y-1 border-t border-white/20 pt-4 text-sm">
           <div className="px-3 pb-2">{user.fullName}</div>
+          <NavLink to="/mises-a-jour" onClick={() => setOpen(false)} className={`${row} hover:bg-navy-light`}>
+            <RefreshCw size={16} /> Mises à jour
+            {update.status === 'ready' && <span className="ml-auto rounded bg-accent px-1.5 text-xs">Prête</span>}
+          </NavLink>
           <NavLink to="/mot-de-passe" onClick={() => setOpen(false)} className={`${row} hover:bg-navy-light`}>
             <KeyRound size={16} /> Mot de passe
           </NavLink>
@@ -101,6 +107,7 @@ export function Shell({ user, online, revision, onLogout }: Props) {
               <Route path="/historique" element={<AuditLog />} />
               <Route path="/parametres" element={<SettingsPage />} />
             </>}
+            <Route path="/mises-a-jour" element={<Updates />} />
             <Route path="/mot-de-passe" element={<ChangePassword />} />
             <Route path="*" element={<Navigate to="/" replace />} />
           </Routes>
