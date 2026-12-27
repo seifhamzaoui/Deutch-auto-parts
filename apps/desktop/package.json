@@ -1,0 +1,16 @@
+{
+  "name": "@dap/desktop",
+  "productName": "Deutsch Auto Parts",
+  "description": "Gestion commerciale Deutsch Auto Parts",
+  "author": "Deutsch Auto Parts",
+  "version": "0.1.0",
+  "private": true,
+  "main": "dist/main.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "start": "npm run build && electron .",
+    "dist": "npm run build && electron-builder --win nsis --publish never"
+  },
+  "dependencies": { "electron-updater": "^6", "socket.io-client": "^4" },
+  "devDependencies": { "electron": "45.8.2", "electron-builder": "^26" }
+}

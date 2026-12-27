@@ -1,0 +1,30 @@
+{
+  "name": "@dap/server",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "generate": "prisma generate",
+    "build": "prisma generate && tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@nestjs/common": "^11",
+    "@nestjs/core": "^11",
+    "@nestjs/platform-express": "^11",
+    "@nestjs/platform-socket.io": "^11",
+    "@nestjs/websockets": "^11",
+    "@node-rs/argon2": "^2",
+    "@prisma/client": "^6",
+    "class-transformer": "^0.5",
+    "class-validator": "^0.14",
+    "reflect-metadata": "^0.2",
+    "rxjs": "^7",
+    "socket.io": "^4",
+    "pg": "^8"
+  },
+  "devDependencies": {
+    "@types/express": "^5",
+    "prisma": "^6",
+    "socket.io-client": "^4",
+    "@types/pg": "^8"
+  }
+}

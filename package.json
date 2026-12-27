@@ -1,0 +1,23 @@
+{
+  "name": "deutsch-auto-parts",
+  "version": "0.1.0",
+  "private": true,
+  "workspaces": [
+    "apps/*"
+  ],
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "dev:desktop": "npm run bundle && npm run build -w @dap/web && npm run start -w @dap/desktop",
+    "build": "npm run build -w @dap/server && npm run build -w @dap/web && npm run build -w @dap/desktop",
+    "test": "node scripts/test.mjs",
+    "bundle": "node scripts/bundle.mjs",
+    "test:bundle": "node scripts/test.mjs --bundle",
+    "dist": "npm run bundle && npm run build -w @dap/web && npm run dist -w @dap/desktop"
+  },
+  "devDependencies": {
+    "@types/node": "^24",
+    "typescript": "~5.9",
+    "@embedded-postgres/windows-x64": "19.0.0-beta.20",
+    "esbuild": "^0.28"
+  }
+}

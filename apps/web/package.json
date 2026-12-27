@@ -1,0 +1,22 @@
+{
+  "name": "@dap/web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": { "dev": "vite", "build": "tsc --noEmit && vite build" },
+  "dependencies": {
+    "lucide-react": "^0.500",
+    "react": "^19",
+    "react-dom": "^19",
+    "react-router-dom": "^7",
+    "socket.io-client": "^4"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "@vitejs/plugin-react": "^5",
+    "tailwindcss": "^4",
+    "vite": "^7"
+  }
+}

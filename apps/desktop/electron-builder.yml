@@ -1,0 +1,27 @@
+appId: dz.deutschautoparts.desktop
+productName: Deutsch Auto Parts
+directories:
+  output: release
+files:
+  - dist/**
+  - package.json
+extraResources:
+  - from: ../web/dist
+    to: web
+  - from: bundle/server
+    to: server
+  - from: bundle/pgsql
+    to: pgsql
+win:
+  target: nsis
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  artifactName: DeutschAutoParts-Setup-${version}.exe
+  language: "1036"
+# Dépôt PUBLIC contenant uniquement les installateurs. À remplacer avant la première publication.
+publish:
+  provider: github
+  owner: A-CONFIGURER
+  repo: deutsch-auto-parts-releases

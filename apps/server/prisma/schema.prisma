@@ -1,0 +1,333 @@
+// Montants : toujours Decimal (NUMERIC), jamais Float.
+// Les contraintes CHECK et les triggers sont dans migrations/0001_init/migration.sql.
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum Role {
+  OWNER
+  EMPLOYEE
+}
+
+/// Droits attribuables aux employés. Journal, Bénéfices, utilisateurs et sauvegardes
+/// n'y figurent pas : ils sont réservés au propriétaire et ne peuvent pas être délégués.
+enum Permission {
+  STOCK_VIEW
+  STOCK_EDIT
+  PURCHASE_PRICES_VIEW
+  PURCHASES
+  SALES
+  CLIENTS
+  CREDITS
+  INVOICES
+}
+
+enum ReferenceType {
+  OEM
+  MANUFACTURER
+}
+
+enum SaleType {
+  STANDARD
+  WORKSHOP
+}
+
+enum MovementType {
+  PURCHASE
+  SALE
+  SALE_RETURN
+  CORRECTION
+}
+
+model User {
+  id            Int          @id @default(autoincrement())
+  username      String       @unique
+  fullName      String
+  passwordHash  String
+  /// Code PIN du module Bénéfices (propriétaire uniquement)
+  profitPinHash String?
+  role          Role         @default(EMPLOYEE)
+  permissions   Permission[]
+  active        Boolean      @default(true)
+  createdAt     DateTime     @default(now()) @db.Timestamptz(3)
+
+  sessions       Session[]
+  auditLogs      AuditLog[]
+  purchases      Purchase[]
+  sales          Sale[]
+  payments       Payment[]
+  returns        SaleReturn[]
+  movements      StockMovement[]
+  priceChanges   PriceHistory[]
+  cashOuts       CashOut[]
+  cashDaysOpened CashDay[]       @relation("openedBy")
+  cashDaysClosed CashDay[]       @relation("closedBy")
+}
+
+model Session {
+  tokenHash String   @id
+  userId    Int
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+  expiresAt DateTime @db.Timestamptz(3)
+
+  @@index([userId])
+}
+
+/// Traçabilité : ajout seul (modification et suppression bloquées par trigger).
+model AuditLog {
+  id        BigInt   @id @default(autoincrement())
+  userId    Int?
+  user      User?    @relation(fields: [userId], references: [id], onDelete: Restrict)
+  action    String
+  entity    String
+  entityId  String?
+  details   Json?
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+
+  @@index([entity, entityId])
+  @@index([createdAt])
+}
+
+model Product {
+  id                 Int      @id @default(autoincrement())
+  designation        String
+  compatibleVehicles String   @default("")
+  brand              String   @default("")
+  quantity           Int      @default(0)
+  purchasePrice      Decimal  @default(0) @db.Decimal(14, 2)
+  /// Prix d'achat + part de transport
+  finalPurchasePrice Decimal  @default(0) @db.Decimal(14, 2)
+  salePrice          Decimal  @default(0) @db.Decimal(14, 2)
+  location           String   @default("")
+  archived           Boolean  @default(false)
+  createdAt          DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt          DateTime @updatedAt @db.Timestamptz(3)
+
+  references    ProductReference[]
+  purchaseLines PurchaseLine[]
+  saleLines     SaleLine[]
+  movements     StockMovement[]
+  priceHistory  PriceHistory[]
+
+  @@index([designation])
+}
+
+model ProductReference {
+  id         Int           @id @default(autoincrement())
+  productId  Int
+  product    Product       @relation(fields: [productId], references: [id], onDelete: Cascade)
+  type       ReferenceType
+  value      String
+  /// Majuscules, sans espaces ni ponctuation : sert à détecter les doublons
+  normalized String
+
+  @@unique([productId, type, normalized])
+  @@index([normalized])
+}
+
+model Supplier {
+  id        Int        @id @default(autoincrement())
+  name      String     @unique
+  phone     String     @default("")
+  address   String     @default("")
+  purchases Purchase[]
+}
+
+model Purchase {
+  id                   Int            @id @default(autoincrement())
+  supplierId           Int
+  supplier             Supplier       @relation(fields: [supplierId], references: [id], onDelete: Restrict)
+  supplierInvoice      String?
+  date                 DateTime       @default(now()) @db.Timestamptz(3)
+  transportTotal       Decimal        @default(0) @db.Decimal(14, 2)
+  /// Transport non réparti (aucune pièce éligible, ou reste d'arrondi)
+  transportUnallocated Decimal        @default(0) @db.Decimal(14, 2)
+  userId               Int
+  user                 User           @relation(fields: [userId], references: [id], onDelete: Restrict)
+  lines                PurchaseLine[]
+
+  @@index([date])
+}
+
+model PurchaseLine {
+  id             Int      @id @default(autoincrement())
+  purchaseId     Int
+  purchase       Purchase @relation(fields: [purchaseId], references: [id], onDelete: Restrict)
+  productId      Int
+  product        Product  @relation(fields: [productId], references: [id], onDelete: Restrict)
+  quantity       Int
+  unitPrice      Decimal  @db.Decimal(14, 2)
+  unitTransport  Decimal  @default(0) @db.Decimal(14, 2)
+  finalUnitPrice Decimal  @db.Decimal(14, 2)
+  salePrice      Decimal  @db.Decimal(14, 2)
+
+  @@index([purchaseId])
+  @@index([productId])
+}
+
+model PriceHistory {
+  id                 Int      @id @default(autoincrement())
+  productId          Int
+  product            Product  @relation(fields: [productId], references: [id], onDelete: Restrict)
+  purchasePrice      Decimal  @db.Decimal(14, 2)
+  finalPurchasePrice Decimal  @db.Decimal(14, 2)
+  salePrice          Decimal  @db.Decimal(14, 2)
+  userId             Int
+  user               User     @relation(fields: [userId], references: [id], onDelete: Restrict)
+  createdAt          DateTime @default(now()) @db.Timestamptz(3)
+
+  @@index([productId, createdAt])
+}
+
+model StockMovement {
+  id            BigInt       @id @default(autoincrement())
+  productId     Int
+  product       Product      @relation(fields: [productId], references: [id], onDelete: Restrict)
+  type          MovementType
+  /// Positif = entrée, négatif = sortie
+  quantity      Int
+  quantityAfter Int
+  /// Identifiant de l'achat, de la vente ou du retour d'origine
+  sourceId      Int?
+  reason        String?
+  userId        Int
+  user          User         @relation(fields: [userId], references: [id], onDelete: Restrict)
+  createdAt     DateTime     @default(now()) @db.Timestamptz(3)
+
+  @@index([productId, createdAt])
+}
+
+model Client {
+  id          Int       @id @default(autoincrement())
+  name        String
+  address     String    @default("")
+  phone       String    @default("")
+  observation String    @default("")
+  createdAt   DateTime  @default(now()) @db.Timestamptz(3)
+  sales       Sale[]
+  payments    Payment[]
+
+  @@index([name])
+}
+
+model Sale {
+  id           Int          @id @default(autoincrement())
+  invoiceNo    String       @unique
+  type         SaleType     @default(STANDARD)
+  date         DateTime     @default(now()) @db.Timestamptz(3)
+  clientId     Int
+  client       Client       @relation(fields: [clientId], references: [id], onDelete: Restrict)
+  plate        String?
+  vin          String?
+  observation  String       @default("")
+  discount     Decimal      @default(0) @db.Decimal(14, 2)
+  total        Decimal      @db.Decimal(14, 2)
+  /// Payé au moment de la vente. Les versements ultérieurs sont dans Payment.
+  paidAtSale   Decimal      @default(0) @db.Decimal(14, 2)
+  /// Échéance, pour les retards de paiement
+  dueDate      DateTime?    @db.Date
+  userId       Int
+  user         User         @relation(fields: [userId], references: [id], onDelete: Restrict)
+  lines        SaleLine[]
+  returns      SaleReturn[]
+
+  @@index([date])
+  @@index([clientId])
+  @@index([vin])
+}
+
+model SaleLine {
+  id          Int              @id @default(autoincrement())
+  saleId      Int
+  sale        Sale             @relation(fields: [saleId], references: [id], onDelete: Restrict)
+  productId   Int
+  product     Product          @relation(fields: [productId], references: [id], onDelete: Restrict)
+  /// Copies figées : la facture et le bénéfice ne changent pas si la fiche évolue
+  designation String
+  reference   String           @default("")
+  quantity    Int
+  unitPrice   Decimal          @db.Decimal(14, 2)
+  unitCost    Decimal          @db.Decimal(14, 2)
+  returnLines SaleReturnLine[]
+
+  @@index([saleId])
+  @@index([productId])
+}
+
+model SaleReturn {
+  id       Int              @id @default(autoincrement())
+  saleId   Int
+  sale     Sale             @relation(fields: [saleId], references: [id], onDelete: Restrict)
+  date     DateTime         @default(now()) @db.Timestamptz(3)
+  /// Montant rendu en espèces ; le reste réduit la dette
+  refunded Decimal          @default(0) @db.Decimal(14, 2)
+  reason   String           @default("")
+  userId   Int
+  user     User             @relation(fields: [userId], references: [id], onDelete: Restrict)
+  lines    SaleReturnLine[]
+
+  @@index([saleId])
+}
+
+model SaleReturnLine {
+  id         Int        @id @default(autoincrement())
+  returnId   Int
+  return     SaleReturn @relation(fields: [returnId], references: [id], onDelete: Restrict)
+  saleLineId Int
+  saleLine   SaleLine   @relation(fields: [saleLineId], references: [id], onDelete: Restrict)
+  quantity   Int
+
+  @@index([saleLineId])
+}
+
+/// Versement d'un client sur sa dette
+model Payment {
+  id          Int      @id @default(autoincrement())
+  clientId    Int
+  client      Client   @relation(fields: [clientId], references: [id], onDelete: Restrict)
+  date        DateTime @default(now()) @db.Timestamptz(3)
+  amount      Decimal  @db.Decimal(14, 2)
+  observation String   @default("")
+  userId      Int
+  user        User     @relation(fields: [userId], references: [id], onDelete: Restrict)
+
+  @@index([clientId])
+  @@index([date])
+}
+
+model CashDay {
+  id              Int       @id @default(autoincrement())
+  date            DateTime  @unique @db.Date
+  openingFund     Decimal   @db.Decimal(14, 2)
+  theoreticalCash Decimal?  @db.Decimal(14, 2)
+  countedCash     Decimal?  @db.Decimal(14, 2)
+  openedById      Int
+  openedBy        User      @relation("openedBy", fields: [openedById], references: [id], onDelete: Restrict)
+  closedById      Int?
+  closedBy        User?     @relation("closedBy", fields: [closedById], references: [id], onDelete: Restrict)
+  closedAt        DateTime? @db.Timestamptz(3)
+}
+
+model CashOut {
+  id          Int      @id @default(autoincrement())
+  date        DateTime @default(now()) @db.Timestamptz(3)
+  amount      Decimal  @db.Decimal(14, 2)
+  reason      String
+  observation String   @default("")
+  userId      Int
+  user        User     @relation(fields: [userId], references: [id], onDelete: Restrict)
+
+  @@index([date])
+}
+
+/// Numérotation continue des factures, incrémentée dans la transaction de vente
+model Counter {
+  name  String @id
+  value Int    @default(0)
+}
