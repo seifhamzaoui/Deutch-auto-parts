@@ -65,6 +65,9 @@ model User {
   movements      StockMovement[]
   priceChanges   PriceHistory[]
   cashOuts       CashOut[]
+  credits        ClientCredit[]
+  orderDrafts    OrderDraft[]
+  specialOrders  SpecialOrder[]
   cashDaysOpened CashDay[]       @relation("openedBy")
   cashDaysClosed CashDay[]       @relation("closedBy")
 }
@@ -107,6 +110,8 @@ model Product {
   finalPurchasePrice Decimal  @default(0) @db.Decimal(14, 2)
   salePrice          Decimal  @default(0) @db.Decimal(14, 2)
   location           String   @default("")
+  /// Achat dont vient le prix d'achat actuel ; vide si le prix a été saisi à la main
+  costPurchaseId     Int?
   /// Désignation, marque, véhicules et références, sans accents ni majuscules
   searchText         String   @default("")
   archived           Boolean  @default(false)
@@ -218,6 +223,7 @@ model Client {
   createdAt   DateTime  @default(now()) @db.Timestamptz(3)
   sales       Sale[]
   payments    Payment[]
+  credits     ClientCredit[]
 
   @@index([name])
 }
@@ -234,7 +240,11 @@ model Sale {
   vin         String?
   observation String       @default("")
   discount    Decimal      @default(0) @db.Decimal(14, 2)
+  /// Main-d'œuvre : comprise dans total, exclue du chiffre d'affaires et du bénéfice des pièces
+  labor       Decimal      @default(0) @db.Decimal(14, 2)
+  /// Pièces, remise déduite, plus main-d'œuvre
   total       Decimal      @db.Decimal(14, 2)
+  paymentMethod String     @default("Espèces")
   /// Payé au moment de la vente. Les versements ultérieurs sont dans Payment.
   paidAtSale  Decimal      @default(0) @db.Decimal(14, 2)
   /// Échéance, pour les retards de paiement
@@ -261,10 +271,13 @@ model SaleLine {
   quantity    Int
   unitPrice   Decimal          @db.Decimal(14, 2)
   unitCost    Decimal          @db.Decimal(14, 2)
+  /// Achat dont vient unitCost
+  costPurchaseId Int?
   returnLines SaleReturnLine[]
 
   @@index([saleId])
   @@index([productId])
+  @@index([costPurchaseId])
 }
 
 model SaleReturn {
@@ -311,6 +324,22 @@ model Payment {
   @@index([date])
 }
 
+/// Crédit ajouté à la main au compte d'un client, sans vente
+model ClientCredit {
+  id          Int      @id @default(autoincrement())
+  requestId   String?  @unique
+  clientId    Int
+  client      Client   @relation(fields: [clientId], references: [id], onDelete: Restrict)
+  date        DateTime @default(now()) @db.Timestamptz(3)
+  amount      Decimal  @db.Decimal(14, 2)
+  reason      String
+  observation String   @default("")
+  userId      Int
+  user        User     @relation(fields: [userId], references: [id], onDelete: Restrict)
+
+  @@index([clientId])
+}
+
 model CashDay {
   id              Int       @id @default(autoincrement())
   date            DateTime  @unique @db.Date
@@ -334,6 +363,41 @@ model CashOut {
   user        User     @relation(fields: [userId], references: [id], onDelete: Restrict)
 
   @@index([date])
+}
+
+/// Liste « À commander » : brouillon, sans effet sur le stock
+model OrderDraft {
+  id           Int      @id @default(autoincrement())
+  requestId    String?  @unique
+  /// Article choisi dans le stock lors de l'ajout, ou nouvel article
+  inStock      Boolean  @default(false)
+  designation  String
+  brand        String   @default("")
+  oem          String[] @default([])
+  manufacturer String[] @default([])
+  vehicle      String   @default("")
+  quantity     Int
+  observation  String   @default("")
+  createdAt    DateTime @default(now()) @db.Timestamptz(3)
+  userId       Int
+  user         User     @relation(fields: [userId], references: [id], onDelete: Restrict)
+}
+
+/// Pièce absente du stock demandée par un client : brouillon, sans effet sur le stock ni les ventes
+model SpecialOrder {
+  id           Int      @id @default(autoincrement())
+  requestId    String?  @unique
+  client       String
+  designation  String
+  brand        String   @default("")
+  oem          String[] @default([])
+  manufacturer String[] @default([])
+  vehicle      String   @default("")
+  quantity     Int
+  observation  String   @default("")
+  createdAt    DateTime @default(now()) @db.Timestamptz(3)
+  userId       Int
+  user         User     @relation(fields: [userId], references: [id], onDelete: Restrict)
 }
 
 /// Numérotation continue des factures, incrémentée dans la transaction de vente

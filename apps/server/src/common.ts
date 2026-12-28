@@ -8,7 +8,8 @@ export const sum = (xs: Prisma.Decimal.Value[]) => xs.reduce<Decimal>((a, b) => 
 export const round2 = (d: Decimal) => d.toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP);
 
 // L'Algérie est à UTC+1 toute l'année : le jour comptable ne dépend pas du réglage du PC.
-export const today = () => new Intl.DateTimeFormat('sv-SE', { timeZone: 'Africa/Algiers' }).format(new Date());
+export const dayOf = (d: Date) => new Intl.DateTimeFormat('sv-SE', { timeZone: 'Africa/Algiers' }).format(d);
+export const today = () => dayOf(new Date());
 export function parseDay(s: string | undefined) {
   const d = new Date(`${s}T00:00:00Z`);
   if (!s || !/^\d{4}-\d{2}-\d{2}$/.test(s) || isNaN(d.getTime()) || d.toISOString().slice(0, 10) !== s) {
@@ -24,12 +25,18 @@ export function period(from: string | undefined, to: string | undefined) {
   return { gte: new Date(a - 3600_000), lt: new Date(b + 23 * 3600_000) };
 }
 
+/** Même heure, à un autre jour. */
+export function moveToDay(date: Date, day: string) {
+  if (day > today()) throw new BadRequestException('Cette date est dans le futur.');
+  return new Date(+date + (+parseDay(day) - +parseDay(dayOf(date))));
+}
+
 /** Refuse toute opération de caisse une fois la journée clôturée (verrou partagé avec la clôture). */
-export async function assertDayOpen(tx: Tx) {
+export async function assertDayOpen(tx: Tx, day = today()) {
   const rows = await tx.$queryRaw<{ closedAt: Date | null }[]>`
-    SELECT "closedAt" FROM "CashDay" WHERE "date" = ${today()}::date FOR SHARE`;
+    SELECT "closedAt" FROM "CashDay" WHERE "date" = ${day}::date FOR SHARE`;
   if (rows[0]?.closedAt) {
-    throw new ConflictException('La journée est clôturée. Le propriétaire peut la rouvrir depuis le Journal.');
+    throw new ConflictException(`La journée${day === today() ? '' : ` du ${day.split('-').reverse().join('/')}`} est clôturée. Le propriétaire peut la rouvrir depuis le Journal.`);
   }
 }
 
@@ -42,12 +49,12 @@ export const audit = (
   },
 });
 
-const fold = (s: string) => s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+export const fold = (s: string) => s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
 export const normRef = (s: string) => fold(s).replace(/[^a-z0-9]/g, '').toUpperCase();
 export const buildSearchText = (p: { designation: string; brand: string; compatibleVehicles: string }, refs: string[]) =>
   [p.designation, p.brand, p.compatibleVehicles, ...refs.flatMap((r) => [r, normRef(r)])].map(fold).join(' | ');
 
-const like = (s: string) => s.replace(/[\\%_]/g, '\\$&');
+export const like = (s: string) => s.replace(/[\\%_]/g, '\\$&');
 /** Chaque mot saisi doit réellement figurer dans la fiche. */
 export function searchFilter(q: string): Prisma.ProductWhereInput {
   const words = fold(q).split(/\s+/).filter(Boolean).slice(0, 10);

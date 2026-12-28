@@ -1,6 +1,7 @@
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, net, protocol, Tray } from 'electron';
 import { autoUpdater } from 'electron-updater';
 import { fork, type ChildProcess } from 'node:child_process';
+import { writeFile } from 'node:fs/promises';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { networkInterfaces } from 'node:os';
@@ -232,6 +233,27 @@ function createWindow() {
   void win.loadURL(`${ORIGIN}/`);
 }
 
+// --- Impression et enregistrement des documents ---
+async function printPage(printer: string) {
+  if (!win) return 'Fenêtre fermée.';
+  const target = win.webContents;
+  if (!(await target.getPrintersAsync()).some((p) => p.name === printer)) return 'Imprimante introuvable. Vérifiez son branchement.';
+  return new Promise<string>((done) => {
+    target.print({ silent: true, deviceName: printer, pageSize: 'A4', margins: { marginType: 'none' } },
+      (ok, reason) => done(ok ? '' : reason || "L'imprimante n'a pas accepté le document."));
+  });
+}
+
+async function savePdf(name: string, data: ArrayBuffer) {
+  const { filePath } = await dialog.showSaveDialog(win!, {
+    title: 'Enregistrer le PDF', defaultPath: join(app.getPath('desktop'), name.replace(/[<>:"/\\|?*]/g, '-')),
+    filters: [{ name: 'PDF', extensions: ['pdf'] }],
+  });
+  if (!filePath) return null;
+  await writeFile(filePath, Buffer.from(data));
+  return filePath;
+}
+
 // --- Mises à jour par GitHub Releases. Sans Internet, le logiciel continue normalement. ---
 type UpdateState = { status: 'unavailable' | 'idle' | 'checking' | 'none' | 'downloading' | 'ready' | 'error'; version?: string; percent?: number };
 let update: UpdateState = { status: 'unavailable' };
@@ -298,6 +320,11 @@ if (!app.requestSingleInstanceLock()) {
     ipcMain.handle('server:get', () => server);
     ipcMain.handle('server:set', (_, url: unknown) => setServer(String(url)));
     ipcMain.handle('server:start-local', startLocalServer);
+    ipcMain.handle('print:list', async () => (await win?.webContents.getPrintersAsync() ?? []).map((p) => ({
+      name: p.name, label: p.displayName || p.name, isDefault: !!(p as { isDefault?: boolean }).isDefault,
+    })));
+    ipcMain.handle('print:page', (_, printer: unknown) => printPage(String(printer)));
+    ipcMain.handle('pdf:save', (_, name: unknown, data: ArrayBuffer) => savePdf(String(name), data));
     ipcMain.handle('update:get', () => update);
     ipcMain.on('update:check', checkUpdates);
     ipcMain.on('update:install', () => void installUpdate());

@@ -2,10 +2,11 @@ import { applyDecorators } from '@nestjs/common';
 import { Permission, ReferenceType, SaleType } from '@prisma/client';
 import { Transform, Type } from 'class-transformer';
 import {
-  ArrayMaxSize, ArrayMinSize, ArrayUnique, IsArray, IsBoolean, IsDateString, IsEnum, IsInt, IsNumber, IsOptional,
+  ArrayMaxSize, ArrayMinSize, ArrayUnique, IsArray, IsBoolean, IsDateString, IsEnum, IsIn, IsInt, IsNumber, IsOptional,
   IsString, IsUUID, Length, Matches, Max, MaxLength, Min, ValidateNested,
 } from 'class-validator';
 
+export const PAYMENT_METHODS = ['Espèces', 'Chèque', 'Virement', 'Carte'];
 const Trim = () => Transform(({ value }) => (typeof value === 'string' ? value.trim() : value));
 const Username = () => Transform(({ value }) => (typeof value === 'string' ? value.trim().toLowerCase() : value));
 const PASSWORD = { message: 'Le mot de passe doit contenir entre 8 et 128 caractères.' };
@@ -78,23 +79,28 @@ export class CreateProductDto extends ProductFields {
 }
 export class UpdateProductDto extends ProductFields {
   @IsOptional() @Money("Prix d'achat") purchasePrice?: number;
-}
-export class CorrectStockDto {
   @Quantity(0) quantity: number;
+  /** Quantité affichée à l'ouverture de la fiche */
   @Quantity(0) expected: number;
-  @Required('Motif') reason: string;
+  @Text(200) reason: string;
+  /** Code PIN défini par le propriétaire */
+  @IsString() @MaxLength(4) pin: string;
 }
 export class PurchaseLineDto extends ProductFields {
+  /** Ligne déjà enregistrée, lors d'une modification */
+  @IsOptional() @IsInt() id?: number;
   @IsOptional() @IsInt() productId?: number;
   @Quantity() quantity: number;
   @Money("Prix d'achat") unitPrice: number;
 }
-export class CreatePurchaseDto {
-  @IsUUID() requestId: string;
+export class UpdatePurchaseDto {
   @Required('Fournisseur') supplier: string;
   @IsOptional() @Text(100) supplierInvoice?: string;
   @Money('Transport') transportTotal: number;
   @Items(() => PurchaseLineDto, 'Ajoutez au moins une pièce.') lines: PurchaseLineDto[];
+}
+export class CreatePurchaseDto extends UpdatePurchaseDto {
+  @IsUUID() requestId: string;
 }
 export class MatchDto {
   @IsArray() @ArrayMaxSize(500) @IsString({ each: true }) @MaxLength(80, { each: true }) references: string[];
@@ -112,23 +118,43 @@ export class PaymentDto {
   @Text(500) observation: string;
 }
 
+export class UpdatePaymentDto {
+  @PositiveMoney('Versement') amount: number;
+  @Day() date: string;
+  @Text(500) observation: string;
+}
+export class ClientCreditDto {
+  @IsUUID() requestId: string;
+  @PositiveMoney('Montant du crédit') amount: number;
+  @Required('Motif') reason: string;
+  @Text(1000) observation: string;
+}
+
 export class SaleLineDto {
+  /** Ligne déjà enregistrée, lors d'une modification */
+  @IsOptional() @IsInt() id?: number;
   @IsInt() productId: number;
   @Quantity() quantity: number;
   @Money('Prix unitaire') unitPrice: number;
 }
-export class CreateSaleDto {
-  @IsUUID() requestId: string;
+class SaleFields {
   @IsEnum(SaleType) type: SaleType;
   @IsOptional() @IsInt() clientId?: number;
   @IsOptional() @ValidateNested() @Type(() => ClientDto) client?: ClientDto;
-  @IsOptional() @Text(30) plate?: string;
   @IsOptional() @Text(30) vin?: string;
   @Text(1000) observation: string;
   @Money('Remise') discount: number;
+  @IsOptional() @Money("Main-d'œuvre") labor?: number;
   @Money('Montant payé') paid: number;
+  @IsOptional() @IsIn(PAYMENT_METHODS, { message: 'Mode de paiement inconnu.' }) paymentMethod?: string;
   @IsOptional() @Day() dueDate?: string;
   @Items(() => SaleLineDto, 'Ajoutez au moins une pièce.') lines: SaleLineDto[];
+}
+export class CreateSaleDto extends SaleFields {
+  @IsUUID() requestId: string;
+}
+export class UpdateSaleDto extends SaleFields {
+  @Day() date: string;
 }
 export class ReturnLineDto {
   @IsInt() saleLineId: number;
@@ -165,6 +191,7 @@ export class ShopDto {
   @Text(100) phone: string;
   @Text(300) legal: string;
   @Text(300) footer: string;
+  @Text(1000) formula: string;
   @Matches(/^(data:image\/(png|jpeg);base64,[A-Za-z0-9+/=]+)?$/, { message: 'Logo : image PNG ou JPEG uniquement.' })
   @MaxLength(700_000, { message: 'Logo trop volumineux (500 Ko maximum).' })
   logo: string;
@@ -175,4 +202,27 @@ export class BackupDirDto {
 export class RestoreDto {
   @IsString() @MaxLength(100) file: string;
   @IsString() @MaxLength(128) password: string;
+}
+
+// --- Brouillons de commandes : sans lien avec le stock -----------------------
+const References = () => applyDecorators(
+  IsArray(), ArrayMaxSize(50), IsString({ each: true }), MaxLength(80, { each: true }),
+  Transform(({ value }) => (Array.isArray(value)
+    ? [...new Set(value.map((v) => (typeof v === 'string' ? v.trim() : v)))].filter((v) => v !== '') : value)));
+class OrderFields {
+  /** Seulement à la création : évite un doublon si la demande est renvoyée */
+  @IsOptional() @IsUUID() requestId?: string;
+  @Required('Désignation') designation: string;
+  @Text(100) brand: string;
+  @References() oem: string[];
+  @References() manufacturer: string[];
+  @Text(1000) vehicle: string;
+  @Quantity() quantity: number;
+  @Text(1000) observation: string;
+}
+export class OrderDraftDto extends OrderFields {
+  @IsBoolean() inStock: boolean;
+}
+export class SpecialOrderDto extends OrderFields {
+  @Required('Nom du client') client: string;
 }

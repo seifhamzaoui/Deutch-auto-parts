@@ -1,24 +1,19 @@
 import { Link } from 'react-router-dom';
-import { can, date, money, useApp, useData, type Money } from '../lib';
+import { can, date, money, useApp, useData, type Money, type Shop } from '../lib';
 import { ErrorText, Figures, Heading, Table, Title } from '../ui';
 
 type Data = {
-  turnoverToday?: Money; turnoverMonth?: Money; totalDebt?: Money; debtors?: number; paymentsTotal?: Money; references?: number;
-  outOfStock?: number; lastSales?: { id: number; invoiceNo: string; client: string; date: string; total: Money }[];
+  debtors?: number; references?: number; lastSales?: { id: number; invoiceNo: string; client: string; date: string; total: Money }[];
   lastPayments?: { id: number; clientId: number; client: string; date: string; amount: Money }[];
 };
 
 export function Dashboard() {
   const { user } = useApp();
   const { data: d, error } = useData<Data>('/dashboard');
+  const formula = useData<Shop>('/settings/shop').data?.formula;
   const items = d ? [
-    d.turnoverToday !== undefined && { label: "Chiffre d'affaires du jour", value: money(d.turnoverToday), strong: true },
-    d.turnoverMonth !== undefined && { label: "Chiffre d'affaires du mois", value: money(d.turnoverMonth), strong: true },
-    d.totalDebt !== undefined && { label: 'Créances restantes', value: money(d.totalDebt) },
-    d.debtors !== undefined && { label: 'Clients débiteurs', value: d.debtors },
-    d.paymentsTotal !== undefined && { label: 'Total des versements reçus', value: money(d.paymentsTotal) },
     d.references !== undefined && { label: 'Pièces différentes en stock', value: d.references },
-    d.outOfStock !== undefined && { label: 'Pièces épuisées', value: d.outOfStock },
+    d.debtors !== undefined && { label: 'Clients débiteurs', value: d.debtors },
   ].filter((x) => !!x) : [];
   const links = [
     ['/vente', 'Nouvelle vente', can(user, 'SALES')], ['/achats/nouveau', 'Nouvel achat', can(user, 'PURCHASES')],
@@ -36,6 +31,11 @@ export function Dashboard() {
       </div>
       <ErrorText>{error}</ErrorText>
       {items.length > 0 && <Figures items={items} />}
+      {formula ? (
+        <p dir="auto" className="formula mx-auto my-10 max-w-4xl whitespace-pre-line text-center text-navy">{formula}</p>
+      ) : formula === '' && user.role === 'OWNER' && (
+        <p className="my-10 text-center text-slate-600">La formule du tableau de bord s'affichera ici. <Link className="link" to="/parametres">Écrire la formule dans Paramètres</Link></p>
+      )}
       <div className="grid gap-x-10 lg:grid-cols-2">
         {d?.lastSales && (
           <div><Heading>Dernières ventes</Heading>

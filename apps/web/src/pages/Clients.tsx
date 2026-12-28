@@ -1,8 +1,9 @@
-import { Plus } from 'lucide-react';
-import { useRef, useState } from 'react';
+import { Pencil, Plus, Printer, Trash2 } from 'lucide-react';
+import { useRef, useState, type ReactNode } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { api } from '../api';
-import { can, date, dateTime, money, num, parseAmount, today, useApp, useData, useDebounced, useList, uuid, type Client, type Money } from '../lib';
+import { can, date, isoDay, money, num, parseAmount, today, useApp, useData, useDebounced, useList, uuid, type Client, type Money } from '../lib';
+import { PrintDialog } from '../print';
 import { Dialog, ErrorText, Field, Figures, Heading, Pager, Search, Table, Title, useSubmit } from '../ui';
 
 export function Clients() {
@@ -64,27 +65,86 @@ function PaymentForm({ id, name, balance, onClose, onSaved }: { id: number; name
   );
 }
 
+function CreditForm({ id, name, onClose, onSaved }: { id: number; name: string; onClose: () => void; onSaved: () => void }) {
+  const requestId = useRef(uuid());
+  const { busy, error, onSubmit } = useSubmit(async (d) => {
+    await api('POST', `/clients/${id}/credits`, {
+      requestId: requestId.current, amount: parseAmount(String(d.get('amount'))), reason: d.get('reason'), observation: d.get('observation'),
+    });
+    onSaved();
+  });
+  return (
+    <Dialog title={`Ajouter un nouveau crédit : ${name}`} onClose={onClose}>
+      <form onSubmit={onSubmit} className="space-y-4">
+        <Field label="Montant du crédit (DA)" name="amount" inputMode="decimal" required autoFocus />
+        <Field label="Motif" name="reason" maxLength={200} required />
+        <Field label="Observation" name="observation" maxLength={1000} />
+        <ErrorText>{error}</ErrorText>
+        <button className="btn-primary" disabled={busy}>Ajouter le crédit</button>
+      </form>
+    </Dialog>
+  );
+}
+
+function PaymentEdit({ payment: p, onClose, onSaved }: { payment: Payment; onClose: () => void; onSaved: () => void }) {
+  const { busy, error, onSubmit } = useSubmit(async (d) => {
+    await api('PATCH', `/clients/payments/${p.id}`, { amount: parseAmount(String(d.get('amount'))), date: d.get('date'), observation: d.get('observation') });
+    onSaved();
+  });
+  return (
+    <Dialog title="Modifier le versement" onClose={onClose}>
+      <form onSubmit={onSubmit} className="space-y-4">
+        <Field label="Montant versé (DA)" name="amount" inputMode="decimal" defaultValue={num(p.amount)} required autoFocus />
+        <Field label="Date du versement" name="date" type="date" max={today()} defaultValue={isoDay(p.date)} required />
+        <Field label="Observation" name="observation" defaultValue={p.observation} />
+        <ErrorText>{error}</ErrorText>
+        <button className="btn-primary" disabled={busy}>Enregistrer</button>
+      </form>
+    </Dialog>
+  );
+}
+
+type Payment = { id: number; date: string; amount: Money; observation: string; user: string; balanceAfter: Money };
 type Detail = Client & {
   totals: Record<'purchases' | 'paidAtSale' | 'payments' | 'paid' | 'balance', Money>;
   sales: { id: number; invoiceNo: string; date: string; total: Money; paidAtSale: Money; returned: Money; credit: Money; remaining: Money; dueDate: string | null }[];
-  payments: { id: number; date: string; amount: Money; observation: string; user: string }[];
+  credits: { id: number; date: string; amount: Money; reason: string; observation: string; user: string; remaining: Money }[];
+  payments: Payment[];
 };
 export function ClientDetail() {
   const { user } = useApp();
   const { data: c, error, reload } = useData<Detail>(`/clients/${useParams().id}`);
-  const [open, setOpen] = useState<'edit' | 'pay' | null>(null);
+  const [open, setOpen] = useState<'edit' | 'pay' | 'credit' | null>(null);
+  const [editing, setEditing] = useState<Payment | null>(null);
+  const [receipt, setReceipt] = useState<Payment | null>(null);
+  const [failure, setFailure] = useState('');
   if (!c) return <><ErrorText>{error}</ErrorText>{!error && 'Chargement…'}</>;
-  const saved = () => { setOpen(null); void reload(); };
-  const balance = num(c.totals.balance);
+  const saved = () => { setOpen(null); setEditing(null); setFailure(''); void reload(); };
   const invoice = (s: Detail['sales'][0]) => (can(user, 'SALES', 'INVOICES') ? <Link className="link" to={`/factures/${s.id}`}>{s.invoiceNo}</Link> : s.invoiceNo);
+  const credits = can(user, 'CREDITS');
+  const cancel = async (path: string, question: string) => {
+    if (!confirm(question)) return;
+    try { await api('DELETE', path); saved(); } catch (e) { setFailure((e as Error).message); }
+  };
+  const history = [
+    ...c.sales.filter((s) => num(s.credit) > 0).map((s) => ({
+      id: `s${s.id}`, date: s.date, origin: <>Facture {invoice(s)}</>, observation: '', amount: s.credit, remaining: s.remaining, dueDate: s.dueDate, action: null as ReactNode,
+    })),
+    ...c.credits.map((k) => ({
+      id: `c${k.id}`, date: k.date, origin: <>{k.reason}</>, observation: k.observation, amount: k.amount, remaining: k.remaining, dueDate: null,
+      action: credits && <button className="link inline-flex items-center gap-1" onClick={() => void cancel(`/clients/credits/${k.id}`, `Annuler le crédit de ${money(k.amount)} (${k.reason}) ? Il sera retiré du compte du client.`)}><Trash2 size={16} /> Annuler</button>,
+    })),
+  ].sort((a, b) => b.date.localeCompare(a.date));
+  const balance = num(c.totals.balance);
   return (
     <section>
       <Title actions={<>
         {can(user, 'CLIENTS') && <button className="btn-secondary" onClick={() => setOpen('edit')}>Modifier</button>}
-        {can(user, 'CREDITS') && balance > 0 && <button className="btn-primary" onClick={() => setOpen('pay')}>Nouveau versement</button>}
+        {credits && <button className="btn-secondary" onClick={() => setOpen('credit')}>Ajouter un nouveau crédit</button>}
+        {credits && balance > 0 && <button className="btn-primary" onClick={() => setOpen('pay')}>Nouveau versement</button>}
       </>}>{c.name}</Title>
       <p className="mb-4 text-slate-600">{[c.phone, c.address, c.observation].filter(Boolean).join(' · ')}</p>
-      <ErrorText>{error}</ErrorText>
+      <ErrorText>{failure || error}</ErrorText>
       <Figures items={[
         { label: balance < 0 ? 'Avoir du client' : 'Dette restante', value: money(Math.abs(balance)), strong: true },
         { label: 'Total des achats', value: money(c.totals.purchases) }, { label: 'Total payé', value: money(c.totals.paid) },
@@ -97,16 +157,27 @@ export function ClientDetail() {
         { head: 'Reste dû', num: true, cell: (s) => <strong>{money(s.remaining)}</strong> }, { head: 'Échéance', cell: (s) => date(s.dueDate) },
       ]} />
       <Heading>Historique des crédits</Heading>
-      <Table rows={c.sales.filter((s) => num(s.credit) > 0)} empty="Aucun crédit accordé." columns={[
-        { head: 'Date', cell: (s) => date(s.date) }, { head: 'N° facture', cell: invoice }, { head: 'Crédit accordé', num: true, cell: (s) => money(s.credit) },
+      <Table rows={history} empty="Aucun crédit accordé." columns={[
+        { head: 'Date', cell: (s) => date(s.date) }, { head: 'Motif', cell: (s) => s.origin }, { head: 'Observation', cell: (s) => s.observation },
+        { head: 'Crédit', num: true, cell: (s) => money(s.amount) }, { head: 'Reste dû', num: true, cell: (s) => money(s.remaining) },
         { head: 'État', cell: (s) => (num(s.remaining) ? (s.dueDate && s.dueDate.slice(0, 10) < today() ? <span className="text-red-700">En retard</span> : 'En cours') : 'Soldé') },
+        ...(c.credits.length && credits ? [{ head: 'Action', cell: (s: (typeof history)[0]) => s.action }] : []),
       ]} />
       <Heading>Versements</Heading>
       <Table rows={c.payments} empty="Aucun versement." columns={[
-        { head: 'Date', cell: (p) => dateTime(p.date) }, { head: 'Montant', num: true, cell: (p) => money(p.amount) },
-        { head: 'Reçu par', cell: (p) => p.user }, { head: 'Observation', cell: (p) => p.observation },
+        { head: 'Date', cell: (p) => date(p.date) }, { head: 'Montant', num: true, cell: (p) => <strong>{money(p.amount)}</strong> },
+        { head: 'Solde après', num: true, cell: (p) => money(p.balanceAfter) }, { head: 'Reçu par', cell: (p) => p.user }, { head: 'Observation', cell: (p) => p.observation },
+        { head: 'Actions', cell: (p) => (
+          <div className="flex flex-wrap gap-x-4 gap-y-1">
+            {credits && <button className="link inline-flex items-center gap-1" title="Modifier le versement" onClick={() => setEditing(p)}><Pencil size={16} /> Modifier</button>}
+            {credits && <button className="link inline-flex items-center gap-1" title="Annuler le versement" onClick={() => void cancel(`/clients/payments/${p.id}`, `Annuler le versement de ${money(p.amount)} du ${date(p.date)} ? La dette du client augmentera d'autant.`)}><Trash2 size={16} /> Annuler</button>}
+            <button className="link inline-flex items-center gap-1" title="Imprimer le bon de versement" onClick={() => setReceipt(p)}><Printer size={16} /> Bon de versement</button>
+          </div>) },
       ]} />
       {open === 'edit' && <ClientForm client={c} onClose={() => setOpen(null)} onSaved={saved} />}
+      {open === 'credit' && <CreditForm id={c.id} name={c.name} onClose={() => setOpen(null)} onSaved={saved} />}
+      {editing && <PaymentEdit payment={editing} onClose={() => setEditing(null)} onSaved={saved} />}
+      {receipt && <PrintDialog title="Bon de versement" file={`Versement ${receipt.id} ${c.name}`} make={(m, shop) => m.paymentReceipt(receipt, c, shop)} onClose={() => setReceipt(null)} />}
       {open === 'pay' && <PaymentForm id={c.id} name={c.name} balance={balance} onClose={() => setOpen(null)} onSaved={saved} />}
     </section>
   );
@@ -117,6 +188,13 @@ export function Credits() {
   const [q, setQ] = useState('');
   const [tab, setTab] = useState<'debt' | 'late' | 'settled'>('debt');
   const [pay, setPay] = useState<Credit | null>(null);
+  const [all, setAll] = useState<Credit[] | null>(null);
+  const [failure, setFailure] = useState('');
+  // Toujours tous les clients, même si une recherche est en cours à l'écran
+  const printAll = async () => {
+    setFailure('');
+    try { setAll((await api<{ rows: Credit[] }>('GET', '/clients/credits')).rows); } catch (e) { setFailure((e as Error).message); }
+  };
   const query = useDebounced(q.trim());
   const { data: d, error, reload } = useData<{ rows: Credit[]; totalDebt: Money; totalPayments: Money; totalOverdue: Money }>(`/clients/credits?q=${encodeURIComponent(query)}`);
   const groups = {
@@ -124,8 +202,9 @@ export function Credits() {
   };
   return (
     <section>
-      <Title>Gestion des crédits</Title>
-      <ErrorText>{error}</ErrorText>
+      <Title actions={<button className="btn-secondary" onClick={() => void printAll()}><Printer size={18} /> Imprimer les crédits de tous les clients</button>}>Gestion des crédits</Title>
+      <ErrorText>{failure || error}</ErrorText>
+      {all && <PrintDialog title="Crédits de tous les clients" file={`Crédits clients ${today()}`} make={(m, shop) => m.creditsA4(all, shop)} onClose={() => setAll(null)} />}
       {d && <Figures items={[
         { label: 'Total des créances', value: money(d.totalDebt), strong: true }, { label: 'Clients débiteurs', value: groups.debt!.length },
         { label: 'En retard', value: money(d.totalOverdue) }, { label: 'Versements reçus', value: money(d.totalPayments) },

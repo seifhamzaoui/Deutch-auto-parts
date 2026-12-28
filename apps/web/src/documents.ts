@@ -1,12 +1,14 @@
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { date, dateTime, money as screenMoney, num, type Money, type JournalData, type Sale, type Shop } from './lib';
+import { desktop } from './api';
 import { openPdf, renderPage } from './pdf';
 
 // L'espace insécable fausse l'alignement à droite de jsPDF
 const money = (v: Money | null | undefined) => screenMoney(v).replace(/\u00a0/g, ' ');
 const NAVY: [number, number, number] = [16, 42, 67];
 const GREEN: [number, number, number] = [46, 139, 87];
+const RIGHT = 195;
 const endY = (d: jsPDF) => (d as unknown as { lastAutoTable: { finalY: number } }).lastAutoTable.finalY;
 const imageType = (s: string) => (s.startsWith('data:image/png') ? 'PNG' : 'JPEG');
 
@@ -18,58 +20,118 @@ function logo(d: jsPDF, shop: Shop, x: number, y: number, maxW: number, maxH: nu
   return p.width * k;
 }
 
-function totals(s: Sale): [string, string][] {
+type Rows = [string, string][];
+function totals(s: Sale, withDebt: boolean): Rows {
   const returned = s.returns.reduce((n, r) => n + num(r.amount), 0);
-  return [
-    ...(num(s.discount) ? [['Sous-total', money(num(s.total) + num(s.discount))], ['Remise', `-${money(s.discount)}`]] as [string, string][] : []),
-    ['Total', money(s.total)], ['Montant payé', money(s.paid)], ['Montant restant', money(s.remaining)],
-    ...(returned ? [['Retours', `-${money(returned)}`]] as [string, string][] : []),
-  ];
+  const parts = num(s.total) - num(s.labor);
+  const rows: Rows = [];
+  if (num(s.discount)) rows.push(['Sous-total', money(parts + num(s.discount))], ['Remise', `-${money(s.discount)}`]);
+  if (num(s.labor)) rows.push(['Total des pièces', money(parts)], ["Main-d'œuvre", money(s.labor)]);
+  rows.push([withDebt ? 'Total de cet achat' : 'Total', money(s.total)], ['Montant payé', money(s.paid)], ['Montant restant', money(s.remaining)]);
+  if (num(s.paid)) rows.push(['Mode de paiement', s.paymentMethod]);
+  if (returned) rows.push(['Retours', `-${money(returned)}`]);
+  if (withDebt && s.debt) {
+    // Des versements ou un retour ont pu réduire le reste de cette facture depuis la vente
+    if (num(s.debt.current) !== num(s.remaining)) rows.push(['Reste de cet achat à ce jour', money(s.debt.current)]);
+    rows.push(['Anciennes dettes impayées', money(s.debt.previous)], ['Solde total restant dû', money(num(s.debt.previous) + num(s.debt.current))]);
+  }
+  return rows;
 }
+const isBold = (label: string) => /^(Total|Total de cet achat|Montant restant|Solde.*|Montant versé)$/.test(label);
 
-export function invoiceA4(s: Sale, shop: Shop) {
-  const d = new jsPDF({ unit: 'mm', format: 'a4' });
-  const right = 195;
+/** En-tête commun à tous les documents A4. */
+function header(d: jsPDF, shop: Shop, title: string, info: string[]) {
   const lw = logo(d, shop, 15, 14, 40, 22);
   const x = lw ? 19 + lw : 15;
   d.setTextColor(...NAVY).setFont('helvetica', 'bold').setFontSize(17).text(shop.name.toUpperCase(), x, 20);
   d.setFont('helvetica', 'normal').setFontSize(9).text('MERCEDES-BENZ & GROUPE VAG', x, 25);
   d.setTextColor(60).text([shop.address, shop.phone, shop.legal].filter(Boolean), x, 30);
-  d.setTextColor(...NAVY).setFont('helvetica', 'bold').setFontSize(15).text(`FACTURE ${s.invoiceNo}`, right, 20, { align: 'right' });
-  d.setFont('helvetica', 'normal').setFontSize(10).setTextColor(60).text(`Date : ${date(s.date)}`, right, 26, { align: 'right' });
-  if (s.dueDate) d.text(`Échéance : ${date(s.dueDate)}`, right, 31, { align: 'right' });
-  d.setDrawColor(...GREEN).setLineWidth(0.8).line(15, 43, right, 43);
+  d.setTextColor(...NAVY).setFont('helvetica', 'bold').setFontSize(15).text(title, RIGHT, 20, { align: 'right' });
+  d.setFont('helvetica', 'normal').setFontSize(10).setTextColor(60).text(info.filter(Boolean), RIGHT, 26, { align: 'right' });
+  d.setDrawColor(...GREEN).setLineWidth(0.8).line(15, 43, RIGHT, 43);
+  d.setTextColor(0);
+}
+function footer(d: jsPDF, text: string) {
+  for (let n = 1; n <= d.getNumberOfPages(); n++) {
+    d.setPage(n).setFont('helvetica', 'normal').setFontSize(9).setTextColor(90).text(d.splitTextToSize(text, 150), 15, 287);
+    d.text(`Page ${n}/${d.getNumberOfPages()}`, RIGHT, 287, { align: 'right' });
+  }
+  return d;
+}
+/** Tableau principal ; « numeric » : première colonne de chiffres, alignée à droite. */
+function grid(d: jsPDF, startY: number, head: string[], body: (string | number)[][], numeric: number, widths: Record<number, number> = {}) {
+  autoTable(d, {
+    startY, margin: { left: 15, right: 15, bottom: 20 }, head: [head], body,
+    styles: { fontSize: 9.5, cellPadding: 2.2, textColor: 20 }, headStyles: { fillColor: NAVY, textColor: 255 }, alternateRowStyles: { fillColor: [244, 247, 250] },
+    columnStyles: Object.fromEntries(Object.entries(widths).map(([k, cellWidth]) => [k, { cellWidth }])),
+    didParseCell: (c) => { if (c.column.index >= numeric) c.cell.styles.halign = 'right'; },
+  });
+}
+function sums(d: jsPDF, startY: number, body: Rows, left = 105) {
+  autoTable(d, {
+    startY, margin: { left, right: 15, bottom: 20 }, theme: 'plain', pageBreak: 'avoid', body,
+    styles: { fontSize: 10.5, cellPadding: 1.4, textColor: 0 }, columnStyles: { 1: { halign: 'right' } },
+    didParseCell: (c) => { if (isBold(String((c.row.raw as string[])[0]))) c.cell.styles.fontStyle = 'bold'; },
+  });
+}
 
-  d.setTextColor(0).setFont('helvetica', 'bold').text(d.splitTextToSize(`Client : ${s.client.name}`, 100), 15, 51);
+export function invoiceA4(s: Sale, shop: Shop, withDebt = false) {
+  const d = new jsPDF({ unit: 'mm', format: 'a4' });
+  header(d, shop, `FACTURE ${s.invoiceNo}`, [`Date : ${date(s.date)}`, s.dueDate ? `Échéance : ${date(s.dueDate)}` : '']);
+  d.setFont('helvetica', 'bold').text(d.splitTextToSize(`Client : ${s.client.name}`, 100), 15, 51);
   d.setFont('helvetica', 'normal');
   const info = [s.client.address, s.client.phone && `Tél. : ${s.client.phone}`].filter(Boolean).flatMap((t) => d.splitTextToSize(t, 100));
   d.text(info, 15, 57);
   const car = [s.plate && `Matricule : ${s.plate}`, s.vin && `VIN : ${s.vin}`].filter(Boolean) as string[];
-  d.text(car, right, 51, { align: 'right' });
-
-  autoTable(d, {
-    startY: Math.max(66, 60 + info.length * 5), margin: { left: 15, right: 15, bottom: 20 },
-    head: [['Désignation', 'Référence', 'Qté', 'Prix unitaire', 'Total']],
-    body: s.lines.map((l) => [l.designation, l.reference, l.quantity, money(l.unitPrice), money(l.total)]),
-    styles: { fontSize: 9.5, cellPadding: 2.2, textColor: 20 }, headStyles: { fillColor: NAVY, textColor: 255 },
-    alternateRowStyles: { fillColor: [244, 247, 250] },
-    columnStyles: { 1: { cellWidth: 40 }, 2: { halign: 'right', cellWidth: 14 }, 3: { halign: 'right', cellWidth: 32 }, 4: { halign: 'right', cellWidth: 34 } },
-    didParseCell: (c) => { if (c.section === 'head' && c.column.index > 1) c.cell.styles.halign = 'right'; },
-  });
-  autoTable(d, {
-    startY: endY(d) + 5, margin: { left: 115, right: 15, bottom: 20 }, theme: 'plain', pageBreak: 'avoid',
-    body: totals(s), styles: { fontSize: 10.5, cellPadding: 1.4 }, columnStyles: { 1: { halign: 'right' } },
-    didParseCell: (c) => { if (/^(Total|Montant restant)$/.test(String((c.row.raw as string[])[0]))) c.cell.styles.fontStyle = 'bold'; },
-  });
-  if (s.observation) d.setFontSize(9.5).text(d.splitTextToSize(`Observation : ${s.observation}`, 90), 15, endY(d) + 6);
-  for (let n = 1; n <= d.getNumberOfPages(); n++) {
-    d.setPage(n).setFontSize(9).setTextColor(90).text(d.splitTextToSize(shop.footer, 150), 15, 287);
-    d.text(`Page ${n}/${d.getNumberOfPages()}`, right, 287, { align: 'right' });
-  }
-  return d;
+  d.text(car, RIGHT, 51, { align: 'right' });
+  grid(d, Math.max(66, 60 + info.length * 5), ['Désignation', 'Référence', 'Qté', 'Prix unitaire', 'Total'],
+    s.lines.map((l) => [l.designation, l.reference, l.quantity, money(l.unitPrice), money(l.total)]), 2, { 1: 40, 2: 14, 3: 32, 4: 34 });
+  sums(d, endY(d) + 5, totals(s, withDebt));
+  if (s.observation) d.setFont('helvetica', 'normal').setFontSize(9.5).text(d.splitTextToSize(`Observation : ${s.observation}`, 80), 15, endY(d) + 6);
+  return footer(d, shop.footer);
 }
 
-export function invoiceTicket(s: Sale, shop: Shop) {
+export type PurchaseDoc = {
+  id: number; date: string; supplier: string; supplierInvoice: string | null; transportTotal: Money; transportUnallocated: Money;
+  lines: { designation: string; brand: string; references: { value: string }[]; quantity: number; unitPrice: Money; finalUnitPrice: Money }[];
+};
+export function purchaseA4(p: PurchaseDoc, shop: Shop) {
+  const d = new jsPDF({ unit: 'mm', format: 'a4' });
+  header(d, shop, `ACHAT N° ${p.id}`, [`Date : ${date(p.date)}`, p.supplierInvoice ? `Facture fournisseur : ${p.supplierInvoice}` : '']);
+  d.setFont('helvetica', 'bold').text(d.splitTextToSize(`Fournisseur : ${p.supplier}`, 170), 15, 51);
+  grid(d, 60, ['Désignation', 'Marque', 'Références', 'Qté', "Prix d'achat", 'Achat final', 'Total'],
+    p.lines.map((l) => [l.designation, l.brand, l.references.map((r) => r.value).join('\n'), l.quantity, money(l.unitPrice), money(l.finalUnitPrice), money(num(l.unitPrice) * l.quantity)]),
+    3, { 1: 22, 2: 34, 3: 11, 4: 25, 5: 25, 6: 27 });
+  const pieces = p.lines.reduce((n, l) => n + num(l.unitPrice) * l.quantity, 0);
+  sums(d, endY(d) + 5, [['Total des pièces', money(pieces)], ['Transport', money(p.transportTotal)], ['Total', money(pieces + num(p.transportTotal))]]);
+  return footer(d, '');
+}
+
+export function paymentReceipt(p: { id: number; date: string; amount: Money; balanceAfter: Money; observation: string }, client: { name: string; phone: string }, shop: Shop) {
+  const d = new jsPDF({ unit: 'mm', format: 'a4' });
+  header(d, shop, 'BON DE VERSEMENT', [`N° ${p.id}`, `Date : ${date(p.date)}`]);
+  const left = num(p.balanceAfter);
+  sums(d, 54, [
+    ['Client', client.name], ...(client.phone ? [['Téléphone', client.phone]] as Rows : []), ['Date du paiement', date(p.date)],
+    ['Montant versé', money(p.amount)], [left < 0 ? 'Avoir du client' : 'Solde restant après le paiement', money(Math.abs(left))],
+    ...(p.observation ? [['Observation', p.observation]] as Rows : []),
+  ], 15);
+  const y = endY(d) + 14;
+  d.setFont('helvetica', 'normal').setFontSize(10).text('Signature du client', 15, y).text('Cachet et signature du magasin', RIGHT, y, { align: 'right' });
+  return footer(d, shop.footer);
+}
+
+/** Tous les clients qui doivent de l'argent, de la plus grande dette à la plus petite. */
+export function creditsA4(rows: { name: string; phone: string; balance: Money }[], shop: Shop) {
+  const d = new jsPDF({ unit: 'mm', format: 'a4' });
+  header(d, shop, 'CRÉDITS DES CLIENTS', [`Au ${date(new Date().toISOString())}`]);
+  const list = rows.filter((r) => num(r.balance) > 0).sort((a, b) => num(b.balance) - num(a.balance));
+  grid(d, 50, ['N°', 'Client', 'Téléphone', 'Crédit restant'], list.map((r, i) => [i + 1, r.name, r.phone, money(r.balance)]), 3, { 0: 14, 2: 40, 3: 45 });
+  sums(d, endY(d) + 5, [['Total', money(Math.round(list.reduce((n, r) => n + num(r.balance), 0) * 100) / 100)]]);
+  return footer(d, `${list.length} client(s) débiteur(s)`);
+}
+
+export function invoiceTicket(s: Sale, shop: Shop, withDebt = false) {
   // Deux passages : le premier mesure la hauteur, le second crée un ticket à la bonne longueur.
   const draw = (height: number) => {
     const d = new jsPDF({ unit: 'mm', format: [80, height] });
@@ -110,7 +172,7 @@ export function invoiceTicket(s: Sale, shop: Shop) {
       pair(`${l.quantity} x ${money(l.unitPrice)}`, money(l.total));
     }
     y += 1; rule();
-    for (const [a, b] of totals(s)) pair(a, b, a === 'Total' || a === 'Montant restant');
+    for (const [a, b] of totals(s, withDebt)) pair(a, b, isBold(a));
     if (s.observation) { y += 1; line(s.observation, { size: 8 }); }
     y += 3;
     if (shop.footer) line(shop.footer, { size: 8, center: true });
@@ -134,11 +196,15 @@ export function journalPdf(j: JournalData, title: string, shop: Shop, closing?: 
     });
     y = endY(d) + 9;
   };
-  part('1. Ventes', ['Date', 'Client', 'N° facture', 'Total', 'Payé', 'Restant', 'Bénéfice'],
+  part('1. Ventes de pièces', ['Date', 'Client', 'N° facture', 'Total', 'Payé', 'Restant', 'Bénéfice'],
     j.sales.map((s) => [date(s.date), s.client, s.invoiceNo, money(s.total), money(s.paid), money(s.remaining), money(s.profit)]), 3);
   if (j.returns.length) {
     part('Retours', ['Date', 'Client', 'N° facture', 'Valeur', 'Remboursé', 'Bénéfice'],
       j.returns.map((r) => [date(r.date), r.client, r.invoiceNo, money(r.amount), money(r.refunded), money(r.profit)]), 3);
+  }
+  if (j.labor.length) {
+    part("Main-d'œuvre (prestations, hors ventes de pièces)", ['Date', 'Client', 'N° facture', 'Montant', 'Payé', 'Restant'],
+      j.labor.map((l) => [date(l.date), l.client, l.invoiceNo, money(l.amount), money(l.paid), money(l.remaining)]), 3);
   }
   part('2. Versements reçus', ['Date', 'Client', 'Montant'], j.payments.map((p) => [date(p.date), p.client, money(p.amount)]), 2);
   part('3. Sorties de caisse', ['Date', 'Motif', 'Observation', 'Montant'], j.cashOuts.map((c) => [date(c.date), c.reason, c.observation, money(c.amount)]), 3);
@@ -146,35 +212,85 @@ export function journalPdf(j: JournalData, title: string, shop: Shop, closing?: 
     j.sales.map((s) => [s.client, s.invoiceNo, money(s.paid), money(s.remaining), money(s.profit)]), 2);
   const t = j.totals;
   part('Récapitulatif', ['Désignation', 'Montant'], [
-    ['Fond de caisse', money(t.openingFund)], ['Total des ventes', money(t.sales)], ['Encaissé sur les ventes', money(t.collected)],
+    ['Fond de caisse', money(t.openingFund)], ['Ventes de pièces', money(t.sales)], ['Encaissé sur les pièces', money(t.collected)],
+    ...(num(t.labor) ? [["Main-d'œuvre", money(t.labor)], ["Encaissé sur la main-d'œuvre", money(t.laborCollected)]] : []),
     ['Versements reçus', money(t.payments)], ['Crédits accordés', money(t.credits)], ['Sorties de caisse', money(t.cashOuts)],
     ...(num(t.refunds) ? [['Remboursements de retours', money(t.refunds)]] : []),
-    ['Bénéfice', money(t.profit)], ['Caisse théorique', money(j.theoreticalCash)],
+    ['Bénéfice sur les pièces', money(t.profit)], ['Caisse théorique', money(j.theoreticalCash)],
     ...(closing ? [['Caisse réelle', closing.counted], ['Différence', closing.difference]] : []),
   ], 1);
   return d;
 }
 
-/** Imprime exactement le PDF : même rendu sur PC et téléphone. */
-export async function printPdf(d: jsPDF) {
+export type OrderDoc = { client?: string; designation: string; brand: string; oem: string[]; manufacturer: string[]; vehicle: string; quantity: number; observation: string };
+/** Liste « À commander » ou commandes spéciales, entière ou limitée à quelques lignes. */
+export function ordersA4(rows: OrderDoc[], title: string, shop: Shop) {
+  const d = new jsPDF({ unit: 'mm', format: 'a4' });
+  header(d, shop, title, [`Imprimé le ${date(new Date().toISOString())}`]);
+  const special = rows.some((r) => r.client !== undefined);
+  const cols: [string, number, (r: OrderDoc, i: number) => string | number][] = [
+    ['N°', 9, (_, i) => i + 1], ...(special ? [['Client', 25, (r: OrderDoc) => r.client ?? '']] as [string, number, (r: OrderDoc) => string][] : []),
+    ['Désignation', special ? 31 : 40, (r) => r.designation], ['Marque', special ? 18 : 22, (r) => r.brand], ['Réf. OEM', special ? 25 : 29, (r) => r.oem.join('\n')],
+    ['Réf. fabricant', special ? 25 : 29, (r) => r.manufacturer.join('\n')], ['Véhicule', special ? 21 : 24, (r) => r.vehicle.split(', ').join('\n')],
+    ['Qté', 10, (r) => r.quantity],
+  ];
+  cols[special ? 2 : 1][1] += 180 - cols.reduce((n, c) => n + c[1], 0); // la désignation prend la largeur restante
+  autoTable(d, {
+    startY: 50, margin: { left: 15, right: 15, bottom: 20 }, head: [cols.map((c) => c[0])],
+    // L'observation occupe toute la largeur sous sa ligne : elle reste lisible même longue
+    body: rows.flatMap((r, i) => [
+      cols.map((c) => ({ content: c[2](r, i), styles: { fontStyle: c[0] === 'Désignation' || c[0] === 'Qté' ? 'bold' as const : 'normal' as const } })),
+      ...(r.observation ? [[{ content: `Observation : ${r.observation}`, colSpan: cols.length, styles: { textColor: 70, fontSize: 8.5 } }]] : []),
+    ]),
+    rowPageBreak: 'avoid', styles: { fontSize: 9, cellPadding: 2, textColor: 20, lineColor: [200, 208, 216], lineWidth: 0.1 }, headStyles: { fillColor: NAVY, textColor: 255 }, theme: 'grid',
+    columnStyles: Object.fromEntries(cols.map((c, i) => [i, { cellWidth: c[1] }])),
+  });
+  return footer(d, `${rows.length} article(s), ${rows.reduce((n, r) => n + r.quantity, 0)} pièce(s)`);
+}
+
+/** Pages du document en images : même rendu à l'écran, sur PC et sur téléphone. */
+export async function pageImages(d: jsPDF, scale: number) {
   const doc = await openPdf(d.output('arraybuffer'));
+  try {
+    const out: string[] = [];
+    for (let n = 1; n <= doc.numPages; n++) out.push((await renderPage(doc, n, scale)).toDataURL('image/png'));
+    return out;
+  } finally {
+    await doc.loadingTask.destroy();
+  }
+}
+
+/** Imprime exactement le PDF. Avec une imprimante, l'envoi est direct ; sinon Windows demande laquelle utiliser. */
+export async function printPdf(d: jsPDF, printer?: string) {
   const box = document.createElement('div');
   box.id = 'print';
   const { width, height } = d.internal.pageSize;
   const style = document.createElement('style');
   style.textContent = `@page { size: ${width}mm ${height}mm; margin: 0; }`;
-  try {
-    for (let n = 1; n <= doc.numPages; n++) {
-      const img = new Image();
-      img.src = (await renderPage(doc, n, 3)).toDataURL('image/png');
-      await img.decode();
-      box.append(img);
-    }
-    document.body.append(box, style);
-    const clean = () => { box.remove(); style.remove(); };
+  for (const src of await pageImages(d, 3)) {
+    const img = new Image();
+    img.src = src;
+    await img.decode();
+    box.append(img);
+  }
+  document.body.append(box, style);
+  const clean = () => { box.remove(); style.remove(); };
+  if (!printer || !desktop) {
     addEventListener('afterprint', clean, { once: true });
     window.print();
-  } finally {
-    await doc.loadingTask.destroy();
+    return;
   }
+  try {
+    const failure = await desktop.print(printer);
+    if (failure) throw new Error(failure);
+  } finally {
+    clean();
+  }
+}
+
+/** Rend false si l'utilisateur annule. */
+export async function savePdf(d: jsPDF, name: string) {
+  if (desktop) return !!(await desktop.savePdf(name, d.output('arraybuffer')));
+  d.save(name);
+  return true;
 }

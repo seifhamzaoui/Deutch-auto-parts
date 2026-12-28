@@ -99,6 +99,7 @@ export async function restoreBackup(url: string, data: Buffer) {
     if (!(await db.query(`SELECT 1 FROM "User" WHERE "role" = 'OWNER'`)).rowCount) {
       throw new Error('Cette sauvegarde ne contient aucun compte propriétaire.');
     }
+    if (!head.migrations!.includes('0003_corrections')) await db.query('SELECT link_purchase_costs()');
     // Les numéros automatiques reprennent après le dernier utilisé
     const seqs = await db.query(`
       SELECT table_name AS t, column_name AS c FROM information_schema.columns

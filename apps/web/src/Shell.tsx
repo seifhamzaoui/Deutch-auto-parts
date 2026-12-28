@@ -1,5 +1,5 @@
 import {
-  BarChart3, BookOpen, Car, CreditCard, FileText, History, KeyRound, LayoutDashboard, LogOut, Menu,
+  BarChart3, BookOpen, Car, ClipboardList, Star, CreditCard, FileText, History, KeyRound, LayoutDashboard, LogOut, Menu,
   Package, RefreshCw, Settings, ShoppingCart, Truck, UserCog, Users as UsersIcon, X, type LucideIcon,
 } from 'lucide-react';
 import { useState } from 'react';
@@ -9,9 +9,10 @@ import { can } from './lib';
 import { ChangePassword } from './pages/Auth';
 import { ClientDetail, Clients, Credits } from './pages/Clients';
 import { Dashboard } from './pages/Dashboard';
+import { OrderDrafts, SpecialOrders } from './pages/Orders';
 import { AuditLog, Journal, Profits } from './pages/Owner';
-import { NewPurchase, PurchaseDetail, Purchases } from './pages/Purchases';
-import { InvoiceDetail, Invoices, NewSale, Vehicle } from './pages/Sales';
+import { EditPurchase, NewPurchase, PurchaseDetail, Purchases, SupplierDetail } from './pages/Purchases';
+import { EditSale, InvoiceDetail, Invoices, NewSale, Vehicle } from './pages/Sales';
 import { Settings as SettingsPage } from './pages/Settings';
 import { Stock } from './pages/Stock';
 import { Updates, useUpdate } from './pages/Updates';
@@ -24,6 +25,8 @@ const MENU: Item[] = [
   { label: 'Nouvelle vente', icon: ShoppingCart, to: '/vente', permission: ['SALES'] },
   { label: 'Stock', icon: Package, to: '/stock', permission: ['STOCK_VIEW', 'STOCK_EDIT'] },
   { label: 'Achats', icon: Truck, to: '/achats', permission: ['PURCHASES'] },
+  { label: 'À commander', icon: ClipboardList, to: '/a-commander', permission: ['PURCHASES'] },
+  { label: 'Commande spéciale client', icon: Star, to: '/commandes-speciales', permission: ['PURCHASES', 'SALES'] },
   { label: 'Factures', icon: FileText, to: '/factures', permission: ['SALES', 'INVOICES'] },
   { label: 'Clients', icon: UsersIcon, to: '/clients', permission: ['CLIENTS', 'CREDITS'] },
   { label: 'Crédits', icon: CreditCard, to: '/credits', permission: ['CREDITS'] },
@@ -84,11 +87,16 @@ export function Shell({ user, online, revision, onLogout }: Props) {
           <Routes>
             <Route path="/" element={<Dashboard />} />
             {can(user, 'SALES') && <Route path="/vente" element={<NewSale />} />}
+            {can(user, 'SALES') && <Route path="/factures/:id/modifier" element={<EditSale />} />}
             {can(user, 'STOCK_VIEW', 'STOCK_EDIT') && <Route path="/stock" element={<Stock />} />}
+            {can(user, 'PURCHASES', 'SALES') && <Route path="/commandes-speciales" element={<SpecialOrders />} />}
             {can(user, 'PURCHASES') && <>
+              <Route path="/a-commander" element={<OrderDrafts />} />
               <Route path="/achats" element={<Purchases />} />
               <Route path="/achats/nouveau" element={<NewPurchase />} />
+              <Route path="/achats/fournisseur/:id" element={<SupplierDetail />} />
               <Route path="/achats/:id" element={<PurchaseDetail />} />
+              <Route path="/achats/:id/modifier" element={<EditPurchase />} />
             </>}
             {can(user, 'SALES', 'INVOICES') && <>
               <Route path="/factures" element={<Invoices />} />

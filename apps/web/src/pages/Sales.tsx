@@ -1,53 +1,82 @@
-import { Download, Printer, Trash2 } from 'lucide-react';
+import { Pencil, Printer, Trash2 } from 'lucide-react';
 import { useRef, useState } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { api } from '../api';
 import {
-  can, cents, date, dateTime, money, num, parseAmount, today, useApp, useData, useDebounced, useList, uuid,
-  type Client, type Money, type Page, type Product, type Sale, type Shop,
+  can, cents, date, dateTime, fold, isoDay, money, num, parseAmount, today, useApp, useData, useDebounced, useList, uuid,
+  type Client, type Money, type Product, type Sale, type Shop,
 } from '../lib';
-import { Dialog, ErrorText, Field, Figures, Heading, Pager, Search, Table, Title, useSubmit } from '../ui';
+import { InvoicePrint } from '../print';
+import { Combobox, Dialog, ErrorText, Field, Figures, Heading, Pager, Search, Table, Title, useSubmit } from '../ui';
 import { ProductPicker } from './Stock';
 
-type Item = { product: Product; quantity: string; price: string };
+const PAYMENT_METHODS = ['Espèces', 'Chèque', 'Virement', 'Carte'];
+/** « stock » : quantité vendable, y compris les pièces déjà sur la facture modifiée. */
+type Item = {
+  id: number; lineId?: number; productId: number; designation: string; brand: string; references: string[]; location: string; stock: number; quantity: string; price: string;
+};
+
 export function NewSale() {
+  return <SaleForm />;
+}
+export function EditSale() {
+  const { data: s, error } = useData<Sale>(`/sales/${useParams().id}`);
+  if (!s) return <><ErrorText>{error}</ErrorText>{!error && 'Chargement…'}</>;
+  return <SaleForm key={s.id} sale={s} />;
+}
+
+function SaleForm({ sale: s }: { sale?: Sale }) {
   const navigate = useNavigate();
-  const [client, setClient] = useState<Client | null>(null);
+  const clients = useData<Client[]>('/clients/all');
+  const [client, setClient] = useState<Client | null>(s ? { ...s.client, observation: '' } : null);
   const [fresh, setFresh] = useState({ name: '', address: '', phone: '' });
-  const [items, setItems] = useState<Item[]>([]);
-  const [workshop, setWorkshop] = useState(false);
-  const [plate, setPlate] = useState('');
-  const [vin, setVin] = useState('');
-  const [observation, setObservation] = useState('');
-  const [discount, setDiscount] = useState('');
-  const [paid, setPaid] = useState('');
-  const [dueDate, setDueDate] = useState('');
+  const [items, setItems] = useState<Item[]>(() => s?.lines.map((l) => ({
+    id: l.id, lineId: l.id, productId: l.productId, designation: l.designation, brand: '', references: [...l.oem, ...l.manufacturer], location: '',
+    stock: l.inStock + l.quantity, quantity: String(l.quantity), price: String(num(l.unitPrice)),
+  })) ?? []);
+  const [workshop, setWorkshop] = useState(s?.type === 'WORKSHOP');
+  const [vin, setVin] = useState(s?.vin ?? '');
+  const [observation, setObservation] = useState(s?.observation ?? '');
+  const [labor, setLabor] = useState(s && num(s.labor) ? String(num(s.labor)) : '');
+  const [discount, setDiscount] = useState(s && num(s.discount) ? String(num(s.discount)) : '');
+  const [paid, setPaid] = useState(s ? String(num(s.paid)) : '');
+  const [method, setMethod] = useState(s?.paymentMethod ?? PAYMENT_METHODS[0]);
+  const [dueDate, setDueDate] = useState(s?.dueDate?.slice(0, 10) ?? '');
+  const [day, setDay] = useState(s ? isoDay(s.date) : today());
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const requestId = useRef(uuid());
-  const term = useDebounced(fresh.name.trim());
-  const found = useData<Page<Client>>(!client && term ? `/clients?q=${encodeURIComponent(term)}` : null);
 
-  const set = (id: number, v: Partial<Item>) => setItems((xs) => xs.map((x) => (x.product.id === id ? { ...x, ...v } : x)));
-  const add = (p: Product) => setItems((xs) => (xs.some((x) => x.product.id === p.id)
-    ? xs.map((x) => (x.product.id === p.id ? { ...x, quantity: String(Math.min(p.quantity, Number(x.quantity) + 1)) } : x))
-    : [...xs, { product: p, quantity: '1', price: String(num(p.salePrice)) }]));
-  const sub = cents(items.reduce((n, i) => n + (Number(i.quantity) || 0) * (parseAmount(i.price) || 0), 0));
-  const total = cents(sub - (parseAmount(discount) || 0));
+  const set = (id: number, v: Partial<Item>) => setItems((xs) => xs.map((x) => (x.id === id ? { ...x, ...v } : x)));
+  const add = (p: Product) => setItems((xs) => (xs.some((x) => x.productId === p.id)
+    ? xs.map((x) => (x.productId === p.id ? { ...x, quantity: String(Math.min(x.stock, Number(x.quantity) + 1)) } : x))
+    : [...xs, {
+      id: -p.id, productId: p.id, designation: p.designation, brand: p.brand, references: p.references.map((r) => r.value), location: p.location,
+      stock: p.quantity, quantity: '1', price: String(num(p.salePrice)),
+    }]));
+  const parts = cents(items.reduce((n, i) => n + (Number(i.quantity) || 0) * (parseAmount(i.price) || 0), 0));
+  const work = workshop ? parseAmount(labor) || 0 : 0;
+  const total = cents(parts - (parseAmount(discount) || 0) + work);
   const left = cents(total - (parseAmount(paid) || 0));
+  const options = clients.data?.map((c) => ({ ...c, label: c.name, hint: [c.phone, c.address].filter(Boolean).join(' · ') }));
+  const typed = fold(fresh.name);
+  const twin = typed ? options?.find((c) => fold(c.name) === typed) : undefined;
 
   const save = async () => {
     setError('');
     if (!client && !fresh.name.trim()) return setError('Choisissez un client ou saisissez son nom.');
+    if (workshop && !vin.trim()) return setError('Vente atelier : indiquez le VIN du véhicule.');
     if (paid.trim() === '') return setError('Indiquez le montant payé (0 pour une vente à crédit).');
     setBusy(true);
     try {
-      const s = await api<Sale>('POST', '/sales', {
-        requestId: requestId.current, type: workshop ? 'WORKSHOP' : 'STANDARD', ...(client ? { clientId: client.id } : { client: { ...fresh, observation: '' } }),
-        ...(workshop && { plate, vin }), observation, discount: parseAmount(discount), paid: parseAmount(paid), ...(left > 0 && dueDate && { dueDate }),
-        lines: items.map((i) => ({ productId: i.product.id, quantity: Number(i.quantity), unitPrice: parseAmount(i.price) })),
-      });
-      navigate(`/factures/${s.id}?nouvelle=1`, { replace: true });
+      const body = {
+        type: workshop ? 'WORKSHOP' : 'STANDARD', ...(client ? { clientId: client.id } : { client: { ...fresh, observation: '' } }),
+        ...(workshop && { vin, labor: parseAmount(labor) }), observation, discount: parseAmount(discount), paid: parseAmount(paid), paymentMethod: method,
+        ...(left > 0 && dueDate && { dueDate }),
+        lines: items.map((i) => ({ id: i.lineId, productId: i.productId, quantity: Number(i.quantity), unitPrice: parseAmount(i.price) })),
+      };
+      const r = s ? await api<Sale>('PUT', `/sales/${s.id}`, { ...body, date: day }) : await api<Sale>('POST', '/sales', { ...body, requestId: requestId.current });
+      navigate(`/factures/${r.id}?${s ? 'modifiee' : 'nouvelle'}=1`, { replace: true });
     } catch (e) {
       setError((e as Error).message);
       setBusy(false);
@@ -56,69 +85,74 @@ export function NewSale() {
 
   return (
     <section>
-      <Title>Nouvelle vente</Title>
-      <Heading>Pièces</Heading>
-      <ProductPicker onPick={add} placeholder="Désignation, référence, marque ou véhicule" />
-      <div className="my-4">
-        <Table rows={items.map((i) => ({ ...i, id: i.product.id }))} empty="Recherchez une pièce pour l'ajouter à la vente." columns={[
-          { head: 'Désignation', cell: (i) => <div className="min-w-40"><strong>{i.product.designation}</strong> {i.product.brand}<span className="block text-sm text-slate-600">{i.product.references[0]?.value}{i.product.location && ` · ${i.product.location}`}</span></div> },
-          { head: 'Quantité', cell: (i) => <><input aria-label={`Quantité de ${i.product.designation}`} type="number" min={1} max={i.product.quantity} className="input-sm w-20!" value={i.quantity} onChange={(e) => set(i.id, { quantity: e.target.value })} />
-            <span className={`block text-sm ${Number(i.quantity) > i.product.quantity ? 'text-red-700' : 'text-slate-600'}`}>{i.product.quantity} en stock</span></> },
-          { head: 'Prix unitaire (DA)', cell: (i) => <input aria-label={`Prix de ${i.product.designation}`} inputMode="decimal" className="input-sm w-32!" value={i.price} onChange={(e) => set(i.id, { price: e.target.value })} /> },
-          { head: 'Total', num: true, cell: (i) => money((Number(i.quantity) || 0) * (parseAmount(i.price) || 0)) },
-          { head: 'Retirer', cell: (i) => <button aria-label={`Retirer ${i.product.designation}`} className="text-slate-500 hover:text-red-700" onClick={() => setItems(items.filter((x) => x.product.id !== i.id))}><Trash2 size={18} /></button> },
-        ]} />
-      </div>
+      <Title actions={s && <Link className="btn-secondary" to={`/factures/${s.id}`}>Annuler</Link>}>{s ? `Modifier la facture ${s.invoiceNo}` : 'Nouvelle vente'}</Title>
+      {!!s?.returns.length && <p className="mb-4 rounded-md bg-amber-100 px-3 py-2 text-amber-900">Cette facture a un retour enregistré : ses pièces, ses prix et sa remise ne peuvent plus être modifiés.</p>}
 
-      <Heading>Client</Heading>
+      <Heading>1. Informations du client</Heading>
       {client ? (
         <p className="flex flex-wrap items-center gap-3"><strong>{client.name}</strong> {[client.phone, client.address].filter(Boolean).join(' · ')}
           {num(client.balance) > 0 && <span className="text-red-700">Doit déjà {money(client.balance)}</span>}
           <button className="link" onClick={() => setClient(null)}>Changer</button></p>
       ) : (
-        <div className="max-w-3xl">
+        <div className="max-w-4xl">
           <div className="grid gap-4 sm:grid-cols-3">
-            <Field label="Nom du client" value={fresh.name} onChange={(e) => setFresh({ ...fresh, name: e.target.value })} autoComplete="off" />
+            <Combobox label="Nom du client" value={fresh.name} onChange={(name) => setFresh({ ...fresh, name })} options={options} onPick={setClient} empty="Aucun client enregistré." />
             <Field label="Téléphone" type="tel" value={fresh.phone} onChange={(e) => setFresh({ ...fresh, phone: e.target.value })} />
             <Field label="Adresse" value={fresh.address} onChange={(e) => setFresh({ ...fresh, address: e.target.value })} />
           </div>
-          {term && found.data && (found.data.rows.length ? (
-            <div className="mt-2 text-sm">Clients existants :{' '}
-              {found.data.rows.slice(0, 8).map((c) => <button key={c.id} className="link mr-3" onClick={() => setClient(c)}>{c.name}{c.phone && ` (${c.phone})`}</button>)}
-            </div>
-          ) : <p className="mt-2 text-sm text-slate-600">Nouveau client : sa fiche sera créée avec la vente.</p>)}
+          <ErrorText>{clients.error}</ErrorText>
+          {twin ? <p className="mt-2 text-sm">Un client porte déjà ce nom : <button className="link" onClick={() => setClient(twin)}>choisir {twin.name}{twin.phone && ` (${twin.phone})`}</button></p>
+            : typed && <p className="mt-2 text-sm text-slate-600">Nouveau client : sa fiche sera créée avec la vente.</p>}
         </div>
       )}
+      {s && <div className="mt-4 max-w-xs"><Field label="Date de la facture" type="date" max={today()} value={day} onChange={(e) => e.target.value && setDay(e.target.value)} /></div>}
 
-      <label className="mt-6 flex items-center gap-2"><input type="checkbox" checked={workshop} onChange={(e) => setWorkshop(e.target.checked)} /> Vente atelier</label>
-      <div className="mt-3 grid max-w-3xl gap-4 sm:grid-cols-2">
+      <Heading>2. Articles vendus</Heading>
+      <ProductPicker onPick={add} placeholder="Désignation, référence, marque ou véhicule" />
+      <div className="my-4">
+        <Table rows={items} empty="Recherchez une pièce pour l'ajouter à la vente." columns={[
+          { head: 'Désignation', cell: (i) => <div className="min-w-40"><strong>{i.designation}</strong> {i.brand}{i.location && <span className="block text-sm text-slate-600">{i.location}</span>}</div> },
+          { head: 'Références', cell: (i) => <ul className="min-w-28">{i.references.map((r) => <li key={r}>{r}</li>)}</ul> },
+          { head: 'Quantité', cell: (i) => <><input aria-label={`Quantité de ${i.designation}`} type="number" min={1} max={i.stock} className="input-sm w-20!" value={i.quantity} onChange={(e) => set(i.id, { quantity: e.target.value })} />
+            <span className={`block text-sm ${Number(i.quantity) > i.stock ? 'text-red-700' : 'text-slate-600'}`}>{i.stock} disponible{i.stock > 1 && 's'}</span></> },
+          { head: 'Prix de vente (DA)', cell: (i) => <input aria-label={`Prix de ${i.designation}`} inputMode="decimal" className="input-sm w-32!" value={i.price} onChange={(e) => set(i.id, { price: e.target.value })} /> },
+          { head: 'Total', num: true, cell: (i) => money((Number(i.quantity) || 0) * (parseAmount(i.price) || 0)) },
+          { head: 'Retirer', cell: (i) => <button aria-label={`Retirer ${i.designation}`} className="text-slate-500 hover:text-red-700" onClick={() => setItems(items.filter((x) => x.id !== i.id))}><Trash2 size={18} /></button> },
+        ]} />
+      </div>
+      <label className="flex items-center gap-2"><input type="checkbox" checked={workshop} onChange={(e) => setWorkshop(e.target.checked)} /> Vente atelier</label>
+      <div className="mt-3 grid max-w-4xl gap-4 sm:grid-cols-3">
         {workshop && <>
-          <Field label="Matricule du véhicule" value={plate} onChange={(e) => setPlate(e.target.value)} />
-          <Field label="VIN / Numéro de châssis" value={vin} onChange={(e) => setVin(e.target.value)} />
+          <Field label="VIN" value={vin} onChange={(e) => setVin(e.target.value)} />
+          <Field label="Montant de la main-d'œuvre" inputMode="decimal" value={labor} onChange={(e) => setLabor(e.target.value)} />
         </>}
-        <div className="sm:col-span-2"><Field label="Observation" value={observation} onChange={(e) => setObservation(e.target.value)} /></div>
+        <Field label="Observation" value={observation} onChange={(e) => setObservation(e.target.value)} />
       </div>
 
-      <Heading>Paiement</Heading>
-      <div className="grid max-w-3xl gap-4 sm:grid-cols-3">
+      <Heading>3. Paiement</Heading>
+      <Figures items={[
+        ...(work ? [{ label: 'Total des pièces', value: money(total - work) }, { label: "Main-d'œuvre", value: money(work) }] : []),
+        { label: 'Montant total de la facture', value: money(total), strong: true }, { label: 'Reste à payer', value: money(left) },
+      ]} />
+      <div className="grid max-w-4xl gap-4 sm:grid-cols-4">
         <Field label="Remise (DA)" inputMode="decimal" value={discount} onChange={(e) => setDiscount(e.target.value)} />
         <div>
           <Field label="Montant payé (DA)" inputMode="decimal" value={paid} onChange={(e) => setPaid(e.target.value)} />
           <button className="link mt-1 text-sm" onClick={() => setPaid(String(total))}>Tout payer</button>
         </div>
-        {left > 0 && paid !== '' && <Field label="Échéance du crédit (facultatif)" type="date" min={today()} value={dueDate} onChange={(e) => setDueDate(e.target.value)} />}
+        <label className="block"><span className="mb-1 block text-sm font-medium">Mode de paiement</span>
+          <select className="input" value={method} onChange={(e) => setMethod(e.target.value)}>{PAYMENT_METHODS.map((m) => <option key={m}>{m}</option>)}</select></label>
+        {left > 0 && paid !== '' && <Field label="Échéance (facultatif)" type="date" min={s ? undefined : today()} value={dueDate} onChange={(e) => setDueDate(e.target.value)} />}
       </div>
-      <div className="mt-6"><Figures items={[
-        { label: 'Total à payer', value: money(total), strong: true }, { label: 'Reste à payer', value: money(left) },
-      ]} /></div>
-      <ErrorText>{error}</ErrorText>
-      <button className="btn-primary mt-4" disabled={busy || !items.length} onClick={() => void save()}>Valider la vente</button>
+      <div className="mt-4"><ErrorText>{error}</ErrorText></div>
+      <button className="btn-primary mt-4" disabled={busy || !items.length} onClick={() => void save()}>{s ? 'Enregistrer les modifications' : 'Valider la vente'}</button>
     </section>
   );
 }
 
 type Row = { id: number; invoiceNo: string; date: string; client: string; type: string; plate: string | null; total: Money; paid: Money; remaining: Money; returned: Money };
 export function Invoices() {
+  const { user } = useApp();
   const list = useList<Row>('/sales');
   return (
     <section>
@@ -130,6 +164,7 @@ export function Invoices() {
         { head: 'Client', cell: (s) => <>{s.client}{s.type === 'WORKSHOP' && <span className="block text-sm text-slate-600">Atelier {s.plate}</span>}</> },
         { head: 'Total', num: true, cell: (s) => money(s.total) }, { head: 'Payé à la vente', num: true, cell: (s) => money(s.paid) },
         { head: 'Restant à la vente', num: true, cell: (s) => money(s.remaining) }, { head: 'Retours', num: true, cell: (s) => (num(s.returned) ? money(s.returned) : '') },
+        ...(can(user, 'SALES') ? [{ head: 'Action', cell: (s: Row) => <Link className="inline-flex items-center gap-1 text-brand hover:underline" to={`/factures/${s.id}/modifier`} aria-label={`Modifier ${s.invoiceNo}`}><Pencil size={16} /> Modifier</Link> }] : []),
       ]} />
       <Pager {...list} />
     </section>
@@ -138,43 +173,32 @@ export function Invoices() {
 
 export function InvoiceDetail() {
   const { user } = useApp();
-  const isNew = useSearchParams()[0].has('nouvelle');
+  const [params] = useSearchParams();
   const { data: s, error, reload } = useData<Sale>(`/sales/${useParams().id}`);
   const shop = useData<Shop>('/settings/shop');
   const [returning, setReturning] = useState(false);
-  const [failure, setFailure] = useState('');
+  const [printing, setPrinting] = useState<'A4' | 'ticket' | null>(null);
   if (!s || !shop.data) return <><ErrorText>{error || shop.error}</ErrorText>{!error && 'Chargement…'}</>;
-  const output = async (format: 'A4' | 'Ticket', print: boolean) => {
-    setFailure('');
-    try {
-      const m = await import('../documents');
-      const doc = format === 'A4' ? m.invoiceA4(s, shop.data!) : m.invoiceTicket(s, shop.data!);
-      if (print) await m.printPdf(doc);
-      else doc.save(`${s.invoiceNo}${format === 'Ticket' ? '-ticket' : ''}.pdf`);
-    } catch (e) {
-      setFailure(`Impression impossible : ${(e as Error).message}`);
-    }
-  };
   return (
     <section>
-      {isNew && <p role="status" className="mb-4 rounded-md bg-green-50 px-3 py-2 text-green-900">Vente enregistrée. <Link className="link" to="/vente">Nouvelle vente</Link></p>}
+      {params.has('modifiee') && <p role="status" className="mb-4 rounded-md bg-green-50 px-3 py-2 text-green-900">Facture modifiée. Le stock et les comptes sont à jour.</p>}
+      {params.has('nouvelle') && <p role="status" className="mb-4 rounded-md bg-green-50 px-3 py-2 text-green-900">Vente enregistrée. <Link className="link" to="/vente">Nouvelle vente</Link></p>}
       <Title actions={<>
-        <button className="btn-primary" onClick={() => void output('A4', true)}><Printer size={18} /> Imprimer A4</button>
-        <button className="btn-primary" onClick={() => void output('Ticket', true)}><Printer size={18} /> Imprimer ticket</button>
-        <button className="btn-secondary" onClick={() => void output('A4', false)}><Download size={18} /> PDF A4</button>
-        <button className="btn-secondary" onClick={() => void output('Ticket', false)}><Download size={18} /> PDF ticket</button>
+        <button className="btn-primary" onClick={() => setPrinting('A4')}><Printer size={18} /> Imprimer A4</button>
+        <button className="btn-primary" onClick={() => setPrinting('ticket')}><Printer size={18} /> Imprimer ticket</button>
+        {can(user, 'SALES') && <Link className="btn-secondary" to={`/factures/${s.id}/modifier`}><Pencil size={18} /> Modifier</Link>}
       </>}>Facture {s.invoiceNo}</Title>
-      <ErrorText>{failure || error}</ErrorText>
+      <ErrorText>{error}</ErrorText>
       <p>{can(user, 'CLIENTS', 'CREDITS') ? <Link className="link font-medium" to={`/clients/${s.client.id}`}>{s.client.name}</Link> : <strong>{s.client.name}</strong>} {[s.client.phone, s.client.address].filter(Boolean).join(' · ')}</p>
       <p className="text-slate-600">{dateTime(s.date)}, par {s.user}{s.dueDate && `. Échéance : ${date(s.dueDate)}`}</p>
       {s.type === 'WORKSHOP' && <p>Vente atelier. {s.plate && `Matricule : ${s.plate}. `}{s.vin && `VIN : ${s.vin}`}</p>}
       {s.observation && <p>Observation : {s.observation}</p>}
       <div className="mt-4"><Figures items={[
-        { label: 'Total', value: money(s.total), strong: true }, ...(num(s.discount) ? [{ label: 'Remise accordée', value: money(s.discount) }] : []),
-        { label: 'Payé à la vente', value: money(s.paid) }, { label: 'Restant à la vente', value: money(s.remaining) },
+        { label: 'Total', value: money(s.total), strong: true }, ...(num(s.labor) ? [{ label: "Dont main-d'œuvre", value: money(s.labor) }] : []), ...(num(s.discount) ? [{ label: 'Remise accordée', value: money(s.discount) }] : []),
+        { label: `Payé à la vente (${s.paymentMethod})`, value: money(s.paid) }, { label: 'Restant à la vente', value: money(s.remaining) },
       ]} /></div>
       <Table rows={s.lines} empty="" columns={[
-        { head: 'Désignation', cell: (l) => l.designation }, { head: 'Référence', cell: (l) => l.reference },
+        { head: 'Désignation', cell: (l) => l.designation }, { head: 'Réf. OEM', cell: (l) => l.oem.join(', ') }, { head: 'Réf. de marque', cell: (l) => l.manufacturer.join(', ') },
         { head: 'Quantité', num: true, cell: (l) => (l.returned ? `${l.quantity} (${l.returned} rendue${l.returned > 1 ? 's' : ''})` : l.quantity) },
         { head: 'Prix unitaire', num: true, cell: (l) => money(l.unitPrice) }, { head: 'Total', num: true, cell: (l) => money(l.total) },
       ]} />
@@ -184,6 +208,7 @@ export function InvoiceDetail() {
           { head: 'Remboursé', num: true, cell: (r) => money(r.refunded) }, { head: 'Motif', cell: (r) => r.reason }, { head: 'Par', cell: (r) => r.user },
         ]} /></>}
       {can(user, 'SALES') && s.lines.some((l) => l.returned < l.quantity) && <button className="btn-secondary mt-6" onClick={() => setReturning(true)}>Enregistrer un retour</button>}
+      {printing && <InvoicePrint sale={s} shop={shop.data} format={printing} onClose={() => setPrinting(null)} />}
       {returning && <ReturnForm sale={s} onClose={() => setReturning(false)} onSaved={() => { setReturning(false); void reload(); }} />}
     </section>
   );
@@ -215,18 +240,15 @@ export function Vehicle() {
   const [q, setQ] = useState('');
   const vin = useDebounced(q.replace(/[\s-]/g, ''), 250);
   const { data, error } = useData<Sale[]>(vin.length >= 4 ? `/sales/vehicle?vin=${encodeURIComponent(vin)}` : null);
-  const rows = data?.flatMap((s) => s.lines.map((l) => ({ ...l, sale: s })));
   return (
     <section>
       <Title>Recherche par VIN</Title>
       <Search autoFocus value={q} onChange={setQ} placeholder="VIN / numéro de châssis (4 caractères minimum)" />
       <ErrorText>{error}</ErrorText>
-      {vin.length >= 4 && <Table rows={rows} empty="Aucune pièce vendue pour ce véhicule." columns={[
-        { head: 'Date', cell: (l) => date(l.sale.date) }, { head: 'Client', cell: (l) => l.sale.client.name },
-        { head: 'Véhicule', cell: (l) => <>{l.sale.plate}<span className="block text-sm text-slate-600">{l.sale.vin}</span></> },
-        { head: 'Désignation', cell: (l) => l.designation }, { head: 'Réf. OEM', cell: (l) => l.oem.join(', ') }, { head: 'Réf. de marque', cell: (l) => l.manufacturer.join(', ') },
-        { head: 'Quantité', num: true, cell: (l) => l.quantity }, { head: 'Prix', num: true, cell: (l) => money(l.unitPrice) },
-        { head: 'Observation', cell: (l) => l.sale.observation }, { head: 'Facture', cell: (l) => <Link className="link" to={`/factures/${l.sale.id}`}>{l.sale.invoiceNo}</Link> },
+      {vin.length >= 4 && <Table rows={data} empty="Aucune facture pour ce véhicule." columns={[
+        { head: 'N° facture', cell: (s) => <Link className="link font-medium" to={`/factures/${s.id}`}>{s.invoiceNo}</Link> }, { head: 'Date', cell: (s) => date(s.date) },
+        { head: 'Client', cell: (s) => s.client.name }, { head: 'VIN', cell: (s) => s.vin }, { head: 'Montant total', num: true, cell: (s) => money(s.total) },
+        { head: 'Observation', cell: (s) => s.observation },
       ]} />}
     </section>
   );

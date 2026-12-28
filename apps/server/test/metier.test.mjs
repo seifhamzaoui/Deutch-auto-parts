@@ -155,11 +155,11 @@ test('vente refusée : montants incohérents, vente atelier sans véhicule', asy
 test('vente atelier retrouvée par VIN', async () => {
   const p = (await find('702851'))[0];
   await ok('POST', '/sales', sale({
-    type: 'WORKSHOP', vin: 'wdd 204 0021a123456', plate: '12345-116-31', paid: 12000, observation: 'Vidange',
+    type: 'WORKSHOP', vin: 'wdd 204 0021a123456', paid: 12000, observation: 'Vidange',
     client: { name: 'Garage Oran', address: 'Oran', phone: '05', observation: '' }, lines: [{ productId: p.id, quantity: 1, unitPrice: 12000 }],
   }));
   const [v] = await ok('GET', '/sales/vehicle?vin=WDD2040021A123456');
-  assert.deepEqual([v.client.name, v.plate, v.lines[0].oem.length, v.lines[0].manufacturer.length], ['Garage Oran', '12345-116-31', 3, 1]);
+  assert.deepEqual([v.client.name, v.vin, v.lines[0].oem.length, v.lines[0].manufacturer.length], ['Garage Oran', 'WDD2040021A123456', 3, 1]);
   assert.ok(!JSON.stringify(v).includes('unitCost'));
 });
 
@@ -189,7 +189,7 @@ test('droits : prix d’achat, Journal, Bénéfices et audit cachés aux employ�
     assert.equal((await api('GET', path, undefined, seller)).status, 403, path);
   }
   const dash = await ok('GET', '/dashboard', undefined, seller);
-  assert.ok(!('turnoverMonth' in dash) && !('totalDebt' in dash) && 'lastSales' in dash);
+  assert.ok(!('debtors' in dash) && 'lastSales' in dash);
   // Même avec tous les droits attribuables
   await ok('PATCH', `/users/${sellerId}`, { permissions: ['STOCK_VIEW', 'STOCK_EDIT', 'PURCHASE_PRICES_VIEW', 'PURCHASES', 'SALES', 'CLIENTS', 'CREDITS', 'INVOICES'] });
   assert.equal((await api('GET', `/journal/day/${today}`, undefined, seller)).status, 403);
@@ -236,13 +236,6 @@ test('bénéfices : code PIN obligatoire, total identique au Journal', async () 
   const rs = [];
   for (let i = 0; i < 6; i++) rs.push((await api('POST', '/profits/unlock', { pin: '0000' })).status);
   assert.deepEqual(rs, [400, 400, 400, 400, 400, 429]);
-});
-
-test('correction de stock : refusée si la quantité a changé', async () => {
-  const p = (await find('Bougie'))[0];
-  const fix = (expected) => api('POST', `/products/${p.id}/correction`, { quantity: 10, expected, reason: 'Inventaire' });
-  assert.equal((await fix(p.quantity + 1)).status, 409);
-  assert.equal((await fix(p.quantity)).status, 200);
 });
 
 test('mouvements : leur somme redonne le stock de chaque pièce', async () => {

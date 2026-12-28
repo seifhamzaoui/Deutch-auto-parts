@@ -3,7 +3,7 @@ import {
   Param, Post, Query, Req,
 } from '@nestjs/common';
 import { hash, verify } from '@node-rs/argon2';
-import type { User } from '@prisma/client';
+import { Prisma, User } from '@prisma/client';
 import { AuthedRequest, can, CurrentUser, OwnerOnly } from './auth.guard';
 import { hashToken } from './auth.service';
 import { accounts, balanceOf } from './clients.controller';
@@ -18,7 +18,7 @@ const PIN_MINUTES = 15;
 async function journal(tx: Tx, from: string, to: string) {
   const date = period(from, to);
   const [sales, returns, payments, cashOuts, days] = await Promise.all([
-    tx.sale.findMany({ where: { date }, include: { client: true, lines: true }, orderBy: { id: 'asc' } }),
+    tx.sale.findMany({ where: { date }, include: { client: true, lines: true }, orderBy: [{ date: 'asc' }, { id: 'asc' }] }),
     tx.saleReturn.findMany({
       where: { date }, include: { sale: { include: { client: true } }, lines: { include: { saleLine: true } } }, orderBy: { id: 'asc' },
     }),
@@ -26,10 +26,19 @@ async function journal(tx: Tx, from: string, to: string) {
     tx.cashOut.findMany({ where: { date }, include: { user: true }, orderBy: { id: 'asc' } }),
     tx.cashDay.findMany({ where: { date: { gte: parseDay(from), lte: parseDay(to) } } }),
   ]);
-  const saleRows = sales.map((s) => ({
-    id: s.id, invoiceNo: s.invoiceNo, date: s.date, client: s.client.name, total: s.total, paid: s.paidAtSale,
-    remaining: s.total.sub(s.paidAtSale), profit: s.total.sub(sum(s.lines.map((l) => l.unitCost.mul(l.quantity)))),
-  }));
+  // Ventes de pièces uniquement. Un paiement partiel couvre d'abord les pièces, puis la main-d'œuvre.
+  const saleRows = sales.map((s) => {
+    const parts = s.total.sub(s.labor);
+    const paid = Prisma.Decimal.min(s.paidAtSale, parts);
+    return {
+      id: s.id, invoiceNo: s.invoiceNo, date: s.date, client: s.client.name, total: parts, paid,
+      remaining: parts.sub(paid), profit: parts.sub(sum(s.lines.map((l) => l.unitCost.mul(l.quantity)))),
+    };
+  });
+  const laborRows = sales.filter((s) => s.labor.gt(0)).map((s) => {
+    const paid = Prisma.Decimal.max(0, s.paidAtSale.sub(s.total.sub(s.labor)));
+    return { id: s.id, invoiceNo: s.invoiceNo, date: s.date, client: s.client.name, amount: s.labor, paid, remaining: s.labor.sub(paid) };
+  });
   const returnRows = returns.map((r) => ({
     id: r.id, invoiceNo: r.sale.invoiceNo, date: r.date, client: r.sale.client.name, amount: r.amount, refunded: r.refunded,
     reason: r.reason, profit: sum(r.lines.map((l) => l.saleLine.unitCost.mul(l.quantity))).sub(r.amount),
@@ -41,15 +50,16 @@ async function journal(tx: Tx, from: string, to: string) {
     cashOuts: sum(cashOuts.map((c) => c.amount)), returns: sum(returnRows.map((r) => r.amount)),
     refunds: sum(returnRows.map((r) => r.refunded)),
     profit: sum([...saleRows, ...returnRows].map((x) => x.profit)),
+    labor: sum(laborRows.map((l) => l.amount)), laborCollected: sum(laborRows.map((l) => l.paid)),
   };
   return {
-    sales: saleRows, returns: returnRows,
+    sales: saleRows, labor: laborRows, returns: returnRows,
     payments: payments.map((p) => ({ id: p.id, date: p.date, client: p.client.name, amount: p.amount })),
     cashOuts: cashOuts.map((c) => ({
       id: c.id, date: c.date, amount: c.amount, reason: c.reason, observation: c.observation, user: c.user.fullName,
     })),
-    totals: { ...t, realCollected: t.collected.add(t.payments) },
-    theoreticalCash: t.openingFund.add(t.collected).add(t.payments).sub(t.cashOuts).sub(t.refunds),
+    totals: { ...t, realCollected: t.collected.add(t.laborCollected).add(t.payments) },
+    theoreticalCash: t.openingFund.add(t.collected).add(t.laborCollected).add(t.payments).sub(t.cashOuts).sub(t.refunds),
   };
 }
 
@@ -128,7 +138,6 @@ export class JournalController {
   @HttpCode(204)
   async reopen(@Param('date') date: string, @CurrentUser() me: User) {
     const key = parseDay(date);
-    if (date !== today()) throw new ConflictException("Seule la journée d'aujourd'hui peut être rouverte.");
     await this.db.$transaction(async (tx) => {
       await lockDay(tx, date);
       const day = await tx.cashDay.findUnique({ where: { date: key } });
@@ -241,31 +250,18 @@ export class DashboardController {
   /** Chaque chiffre n'est envoyé qu'aux utilisateurs autorisés à le voir. */
   @Get('dashboard')
   async dashboard(@CurrentUser() me: User) {
-    const day = today();
-    const owner = me.role === 'OWNER';
-    const month = period(`${day.slice(0, 8)}01`, day);
     const credits = can(me, 'CREDITS');
     const stock = can(me, 'STOCK_VIEW', 'STOCK_EDIT');
     const sales = can(me, 'SALES', 'INVOICES');
-    const turnover = async (range: ReturnType<typeof period>) => {
-      const [s, r] = await Promise.all([
-        this.db.sale.aggregate({ where: { date: range }, _sum: { total: true } }),
-        this.db.saleReturn.aggregate({ where: { date: range }, _sum: { amount: true } }),
-      ]);
-      return D(s._sum.total ?? 0).sub(r._sum.amount ?? 0);
-    };
     const balances = credits ? [...(await accounts(this.db)).values()].map(balanceOf).filter((b) => b.gt(0)) : [];
     return {
-      ...(owner && { turnoverToday: await turnover(period(day, day)), turnoverMonth: await turnover(month) }),
       ...(credits && {
-        totalDebt: sum(balances), debtors: balances.length,
-        paymentsTotal: (await this.db.payment.aggregate({ _sum: { amount: true } }))._sum.amount ?? 0,
+        debtors: balances.length,
         lastPayments: (await this.db.payment.findMany({ include: { client: true }, orderBy: { id: 'desc' }, take: 5 }))
           .map((p) => ({ id: p.id, clientId: p.clientId, client: p.client.name, date: p.date, amount: p.amount })),
       }),
       ...(stock && {
         references: await this.db.product.count({ where: { archived: false, quantity: { gt: 0 } } }),
-        outOfStock: await this.db.product.count({ where: { archived: false, quantity: 0 } }),
       }),
       ...(sales && {
         lastSales: (await this.db.sale.findMany({ include: { client: true }, orderBy: { id: 'desc' }, take: 5 }))

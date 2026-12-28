@@ -67,7 +67,7 @@ function Day({ date, setDate }: { date: string; setDate: (d: string) => void }) 
         {j?.isToday && !closed && <button className="btn-secondary" onClick={() => setOpen('out')}>Nouvelle sortie de caisse</button>}
         {j?.day && !closed && <button className="btn-secondary" onClick={() => setOpen('fund')}>Modifier le fond de caisse</button>}
         {j?.day && !closed && <button className="btn-primary" onClick={() => setOpen('close')}>Clôturer la journée</button>}
-        {closed && j?.isToday && <button className="btn-secondary" onClick={() => void reopen()}>Rouvrir la journée</button>}
+        {closed && <button className="btn-secondary" onClick={() => void reopen()}>Rouvrir la journée</button>}
       </div>
       <ErrorText>{failure || error}</ErrorText>
       {j && !j.day && <FundForm key={date} date={date} onSaved={saved} />}
@@ -144,17 +144,24 @@ function Content({ j }: { j: JournalData }) {
   return (
     <>
       <Figures items={[
-        { label: 'Caisse théorique', value: money(j.theoreticalCash), strong: true }, { label: 'Bénéfice', value: money(t.profit), strong: true },
-        { label: 'Total des ventes', value: money(t.sales) }, { label: 'Encaissé sur les ventes', value: money(t.collected) },
+        { label: 'Caisse théorique', value: money(j.theoreticalCash), strong: true }, { label: 'Bénéfice sur les pièces', value: money(t.profit), strong: true },
+        { label: 'Ventes de pièces', value: money(t.sales) }, { label: 'Encaissé sur les pièces', value: money(t.collected) },
+        ...(num(t.labor) ? [{ label: "Main-d'œuvre", value: money(t.labor) }, { label: "Encaissé sur la main-d'œuvre", value: money(t.laborCollected) }] : []),
         { label: 'Versements reçus', value: money(t.payments) }, { label: 'Encaissements réels', value: money(t.realCollected) },
         { label: 'Crédits accordés', value: money(t.credits) }, { label: 'Sorties de caisse', value: money(t.cashOuts) },
         { label: 'Fond de caisse', value: money(t.openingFund) }, ...(num(t.refunds) ? [{ label: 'Remboursements de retours', value: money(t.refunds) }] : []),
       ]} />
-      <Heading>1. Ventes</Heading>
+      <Heading>1. Ventes de pièces</Heading>
       <Table rows={j.sales} empty="Aucune vente." columns={[
-        { head: 'Heure', cell: (s) => dateTime(s.date) }, { head: 'Client', cell: (s) => s.client }, { head: 'N° facture', cell: invoice }, { head: 'Total facture', num: true, cell: (s) => money(s.total) },
+        { head: 'Heure', cell: (s) => dateTime(s.date) }, { head: 'Client', cell: (s) => s.client }, { head: 'N° facture', cell: invoice }, { head: 'Total des pièces', num: true, cell: (s) => money(s.total) },
         { head: 'Montant payé', num: true, cell: (s) => money(s.paid) }, { head: 'Montant restant', num: true, cell: (s) => money(s.remaining) }, { head: 'Bénéfice', num: true, cell: (s) => money(s.profit) },
       ]} />
+      {j.labor.length > 0 && <><Heading>Main-d'œuvre</Heading>
+        <p className="mb-2 text-sm text-slate-600">Revenu de prestation, suivi à part : il n'entre ni dans les ventes de pièces ni dans leur bénéfice.</p>
+        <Table rows={j.labor} empty="" columns={[
+          { head: 'Client', cell: (l) => l.client }, { head: 'N° facture', cell: invoice }, { head: 'Montant', num: true, cell: (l) => money(l.amount) },
+          { head: 'Payé', num: true, cell: (l) => money(l.paid) }, { head: 'Restant', num: true, cell: (l) => money(l.remaining) },
+        ]} /></>}
       {j.returns.length > 0 && <><Heading>Retours</Heading>
         <Table rows={j.returns} empty="" columns={[
           { head: 'Client', cell: (r) => r.client }, { head: 'N° facture', cell: (r) => r.invoiceNo }, { head: 'Motif', cell: (r) => r.reason }, { head: 'Valeur', num: true, cell: (r) => money(r.amount) },
@@ -218,7 +225,7 @@ export function Profits() {
   const status = useData<{ hasPin: boolean; unlocked: boolean }>('/profits/status');
   const unlock = useSubmit(async (d) => { await api('POST', '/profits/unlock', { pin: d.get('pin') }); await status.reload(); });
   if (!status.data) return <><ErrorText>{status.error}</ErrorText>{!status.error && 'Chargement…'}</>;
-  if (!status.data.hasPin) return <section><Title>Bénéfices</Title><p className="mb-4">Choisissez un code PIN à 4 chiffres pour protéger ce module.</p><PinForm onSaved={() => void status.reload()} /></section>;
+  if (!status.data.hasPin) return <section><Title>Bénéfices</Title><p className="mb-4">Choisissez un code PIN à 4 chiffres pour protéger ce module.</p><PinForm path="/profits/pin" onSaved={() => void status.reload()} /></section>;
   if (!status.data.unlocked) {
     return (
       <section><Title>Bénéfices</Title>
@@ -263,10 +270,10 @@ function ProfitReport({ onLock }: { onLock: () => Promise<void> }) {
   );
 }
 
-export function PinForm({ onSaved }: { onSaved: () => void }) {
+export function PinForm({ path, onSaved }: { path: '/profits/pin' | '/settings/stock-pin'; onSaved: () => void }) {
   const { busy, error, onSubmit } = useSubmit(async (d) => {
     if (d.get('pin') !== d.get('confirm')) throw new Error('Les deux codes sont différents.');
-    await api('POST', '/profits/pin', { pin: d.get('pin'), password: d.get('password') });
+    await api('POST', path, { pin: d.get('pin'), password: d.get('password') });
     onSaved();
   });
   const pin = { type: 'password', inputMode: 'numeric', pattern: '[0-9]{4}', maxLength: 4, autoComplete: 'off', required: true } as const;
@@ -282,11 +289,11 @@ export function PinForm({ onSaved }: { onSaved: () => void }) {
 }
 
 const ENTITIES: Record<string, string> = {
-  product: 'Pièces', purchase: 'Achats', sale: 'Ventes', return: 'Retours', client: 'Clients', payment: 'Versements',
+  product: 'Pièces', purchase: 'Achats', sale: 'Ventes', return: 'Retours', client: 'Clients', payment: 'Versements', credit: 'Crédits ajoutés', orderDraft: 'À commander', specialOrder: 'Commandes spéciales',
   cashOut: 'Sorties de caisse', cashDay: 'Journées', user: 'Utilisateurs', setting: 'Paramètres',
 };
 const ACTIONS: Record<string, string> = {
-  CREATE: 'Création', UPDATE: 'Modification', CORRECT_STOCK: 'Correction de stock', CREATE_OWNER: 'Création du propriétaire', CHANGE_PASSWORD: 'Mot de passe changé',
+  CREATE: 'Création', UPDATE: 'Modification', DELETE: 'Suppression', CANCEL: 'Annulation', CORRECT_STOCK: 'Correction de stock', CREATE_OWNER: 'Création du propriétaire', CHANGE_PASSWORD: 'Mot de passe changé',
   SET_PIN: 'Code PIN changé', OPEN: 'Ouverture', CLOSE: 'Clôture', REOPEN: 'Réouverture', BACKUP: 'Sauvegarde', RESTORE: 'Restauration',
 };
 export function AuditLog() {

@@ -23,6 +23,9 @@ export const cents = (n: number) => Math.round(n * 100) / 100;
 
 const tz = 'Africa/Algiers';
 export const today = () => new Intl.DateTimeFormat('sv-SE', { timeZone: tz }).format(new Date());
+/** Jour au format AAAA-MM-JJ, pour les champs de date. */
+export const isoDay = (d: string) => new Intl.DateTimeFormat('sv-SE', { timeZone: tz }).format(new Date(d));
+export const fold = (s: string) => s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
 export const date = (d: string | null | undefined) => (d ? new Intl.DateTimeFormat('fr-FR', { timeZone: tz }).format(new Date(d)) : '');
 export const dateTime = (d: string) =>
   new Intl.DateTimeFormat('fr-FR', { timeZone: tz, dateStyle: 'short', timeStyle: 'short' }).format(new Date(d));
@@ -81,22 +84,25 @@ export type Product = {
 };
 export type Client = { id: number; name: string; address: string; phone: string; observation: string; balance?: Money };
 export type SaleLine = {
-  id: number; designation: string; reference: string; quantity: number; unitPrice: Money; total: Money; returned: number;
+  id: number; productId: number; inStock: number; designation: string; reference: string; quantity: number; unitPrice: Money; total: Money; returned: number;
   oem: string[]; manufacturer: string[];
 };
 export type Sale = {
   id: number; invoiceNo: string; type: 'STANDARD' | 'WORKSHOP'; date: string; plate: string | null; vin: string | null;
   observation: string; client: { id: number; name: string; address: string; phone: string }; user: string;
-  discount: Money; total: Money; paid: Money; remaining: Money; dueDate: string | null; lines: SaleLine[];
+  discount: Money; labor: Money; total: Money; paid: Money; paymentMethod: string; remaining: Money; dueDate: string | null; lines: SaleLine[];
+  /** Dettes antérieures à la facture et reste dû sur elle aujourd'hui, selon les droits */
+  debt?: { previous: Money; current: Money };
   returns: { id: number; date: string; amount: Money; refunded: Money; reason: string; user: string; pieces: number }[];
 };
-export type Shop = { name: string; address: string; phone: string; legal: string; footer: string; logo: string };
+export type Shop = { name: string; address: string; phone: string; legal: string; footer: string; formula: string; logo: string };
 export type JournalData = {
   sales: { id: number; invoiceNo: string; date: string; client: string; total: Money; paid: Money; remaining: Money; profit: Money }[];
+  labor: { id: number; invoiceNo: string; date: string; client: string; amount: Money; paid: Money; remaining: Money }[];
   returns: { id: number; invoiceNo: string; date: string; client: string; amount: Money; refunded: Money; reason: string; profit: Money }[];
   payments: { id: number; date: string; client: string; amount: Money }[];
   cashOuts: { id: number; date: string; amount: Money; reason: string; observation: string; user: string }[];
-  totals: Record<'openingFund' | 'sales' | 'collected' | 'credits' | 'payments' | 'cashOuts' | 'returns' | 'refunds' | 'profit' | 'realCollected', Money>;
+  totals: Record<'openingFund' | 'sales' | 'collected' | 'credits' | 'payments' | 'cashOuts' | 'returns' | 'refunds' | 'profit' | 'realCollected' | 'labor' | 'laborCollected', Money>;
   theoreticalCash: Money;
 };
 export type DayJournal = JournalData & {

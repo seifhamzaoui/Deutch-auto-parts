@@ -1,5 +1,6 @@
-import { Clock, Plus, Trash2 } from 'lucide-react';
+import { Clock, Pencil, Plus, Trash2 } from 'lucide-react';
 import { useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
 import { api } from '../api';
 import { can, dateTime, money, num, parseAmount, useApp, useData, useDebounced, useList, type Money, type Page, type Product, type Reference } from '../lib';
 import { fromLines, toLines, VehicleInput, VehicleList, VehicleOptions } from '../vehicles';
@@ -13,12 +14,12 @@ export function Stock() {
   const { user } = useApp();
   const list = useList<Product>('/products');
   const [edit, setEdit] = useState<Product | 'new' | null>(null);
-  const [fix, setFix] = useState<Product | null>(null);
+  const [unlock, setUnlock] = useState<Product | null>(null);
+  const [pin, setPin] = useState('');
   const [history, setHistory] = useState<Product | null>(null);
   const editor = can(user, 'STOCK_EDIT');
   const costs = can(user, 'PURCHASE_PRICES_VIEW', 'PURCHASES');
   const sees = can(user, 'STOCK_VIEW', 'STOCK_EDIT');
-  const close = () => { setEdit(null); setFix(null); };
   return (
     <section>
       <Title actions={editor && <button className="btn-primary" onClick={() => setEdit('new')}><Plus size={18} /> Nouvelle pièce</button>}>Stock</Title>
@@ -26,9 +27,9 @@ export function Stock() {
       <ErrorText>{list.error}</ErrorText>
       <Table rows={list.rows} empty={list.q ? 'Aucune pièce ne contient cette recherche.' : 'Le stock est vide. Enregistrez un achat ou créez une pièce.'} columns={[
         { head: 'Désignation', cell: (p) => (
-          <div className="min-w-48">
+          <div className="min-w-40">
             <span className="flex items-start gap-2">
-              {editor ? <button className="link font-medium" onClick={() => setEdit(p)}>{p.designation}</button> : <span className="font-medium">{p.designation}</span>}
+              <span className="font-medium">{p.designation}</span>
               {sees && <button aria-label={`Historique de ${p.designation}`} title="Historique" className="mt-1 text-slate-500 hover:text-brand" onClick={() => setHistory(p)}><Clock size={16} /></button>}
             </span>
           </div>) },
@@ -36,18 +37,15 @@ export function Stock() {
         { head: 'Référence OEM', cell: (p) => <RefList product={p} type="OEM" /> },
         { head: 'Référence de marque', cell: (p) => <RefList product={p} type="MANUFACTURER" /> },
         { head: 'Marque', cell: (p) => p.brand },
-        { head: 'Quantité', num: true, cell: (p) => editor
-          ? <button className={`link tabular-nums ${p.quantity ? '' : 'text-red-700'}`} title="Corriger la quantité" onClick={() => setFix(p)}>{p.quantity}</button>
-          : <span className={p.quantity ? '' : 'text-red-700'}>{p.quantity}</span> },
-        { head: 'Prix', num: true, cell: (p) => <strong>{money(p.salePrice)}</strong> },
+        { head: 'Quantité', num: true, cell: (p) => <span className={p.quantity ? '' : 'text-red-700'}>{p.quantity}</span> },
+        { head: 'Prix de vente', num: true, cell: (p) => <strong>{money(p.salePrice)}</strong> },
         { head: 'Rayonnage', cell: (p) => p.location },
-        ...(costs ? [
-          { head: "Prix d'achat", num: true, cell: (p: Product) => money(p.purchasePrice) },
-          { head: 'Achat final', num: true, cell: (p: Product) => money(p.finalPurchasePrice) }] : []),
+        ...(editor ? [{ head: 'Action', cell: (p: Product) => (
+          <button className="link inline-flex items-center gap-1" aria-label={`Modifier ${p.designation}`} onClick={() => setUnlock(p)}><Pencil size={16} /> Modifier</button>) }] : []),
       ]} />
       <Pager {...list} />
-      {edit && <ProductForm product={edit === 'new' ? null : edit} costs={costs} onClose={() => setEdit(null)} onSaved={() => { close(); void list.reload(); }} />}
-      {fix && <Correction product={fix} onClose={() => setFix(null)} onSaved={() => { close(); void list.reload(); }} />}
+      {edit && <ProductForm product={edit === 'new' ? null : edit} costs={costs} pin={pin} onClose={() => setEdit(null)} onSaved={() => { setEdit(null); void list.reload(); }} />}
+      {unlock && <PinDialog onClose={() => setUnlock(null)} onUnlocked={(code) => { setPin(code); setEdit(unlock); setUnlock(null); }} />}
       {history && <History product={history} costs={costs} onClose={() => setHistory(null)} />}
     </section>
   );
@@ -72,8 +70,9 @@ export function References({ value, onChange }: { value: Reference[]; onChange: 
   );
 }
 
-function ProductForm({ product: p, costs, onClose, onSaved }: { product: Product | null; costs: boolean; onClose: () => void; onSaved: () => void }) {
+function ProductForm({ product: p, costs, pin, onClose, onSaved }: { product: Product | null; costs: boolean; pin: string; onClose: () => void; onSaved: () => void }) {
   const [references, setRefs] = useState<Reference[]>(p?.references ?? [{ type: 'OEM', value: '' }, { type: 'MANUFACTURER', value: '' }]);
+  const [quantity, setQuantity] = useState(String(p?.quantity ?? 0));
   const [vehicles, setVehicles] = useState(toLines(p?.compatibleVehicles ?? ''));
   const { busy, error, onSubmit } = useSubmit(async (d) => {
     const body = {
@@ -81,7 +80,8 @@ function ProductForm({ product: p, costs, onClose, onSaved }: { product: Product
       salePrice: parseAmount(String(d.get('salePrice'))), references: references.filter((r) => r.value.trim()),
       ...(costs && { purchasePrice: parseAmount(String(d.get('purchasePrice'))) }),
     };
-    await (p ? api('PATCH', `/products/${p.id}`, body) : api('POST', '/products', { ...body, quantity: Number(d.get('quantity')) }));
+    await (p ? api('PATCH', `/products/${p.id}`, { ...body, quantity: Number(quantity), expected: p.quantity, reason: d.get('reason') ?? '', pin })
+      : api('POST', '/products', { ...body, quantity: Number(quantity) }));
     onSaved();
   });
   return (
@@ -96,7 +96,8 @@ function ProductForm({ product: p, costs, onClose, onSaved }: { product: Product
           <Field label="Rayonnage" name="location" defaultValue={p?.location} placeholder="Rayon A - Étagère 2" />
           {costs && <Field label="Prix d'achat (DA)" name="purchasePrice" inputMode="decimal" defaultValue={p ? num(p.purchasePrice) : ''} />}
           <Field label="Prix de vente (DA)" name="salePrice" inputMode="decimal" defaultValue={p ? num(p.salePrice) : ''} required />
-          {!p && <Field label="Quantité initiale" name="quantity" type="number" min={0} step={1} defaultValue={0} required />}
+          <Field label={p ? 'Quantité' : 'Quantité initiale'} type="number" min={0} step={1} value={quantity} onChange={(e) => setQuantity(e.target.value)} required />
+          {p && Number(quantity) !== p.quantity && <Field label="Motif du changement de quantité" name="reason" maxLength={200} placeholder="Inventaire, pièce cassée…" />}
         </div>
         <ErrorText>{error}</ErrorText>
         <div className="flex justify-end gap-2">
@@ -108,19 +109,20 @@ function ProductForm({ product: p, costs, onClose, onSaved }: { product: Product
   );
 }
 
-function Correction({ product: p, onClose, onSaved }: { product: Product; onClose: () => void; onSaved: () => void }) {
+function PinDialog({ onClose, onUnlocked }: { onClose: () => void; onUnlocked: (pin: string) => void }) {
+  const { user } = useApp();
   const { busy, error, onSubmit } = useSubmit(async (d) => {
-    await api('POST', `/products/${p.id}/correction`, { quantity: Number(d.get('quantity')), expected: p.quantity, reason: d.get('reason') });
-    onSaved();
+    const pin = String(d.get('pin'));
+    await api('POST', '/products/unlock', { pin });
+    onUnlocked(pin);
   });
   return (
-    <Dialog title={`Corriger la quantité : ${p.designation}`} onClose={onClose}>
-      <form onSubmit={onSubmit} className="space-y-4">
-        <p>Quantité enregistrée : <strong>{p.quantity}</strong></p>
-        <Field label="Quantité réelle" name="quantity" type="number" min={0} step={1} defaultValue={p.quantity} required autoFocus />
-        <Field label="Motif" name="reason" placeholder="Inventaire, pièce cassée…" required />
+    <Dialog title="Modification protégée" onClose={onClose}>
+      <form onSubmit={onSubmit} className="max-w-xs space-y-4">
+        <Field label="Veuillez saisir votre code PIN" name="pin" type="password" inputMode="numeric" pattern="[0-9]{4}" maxLength={4} autoComplete="off" required autoFocus />
         <ErrorText>{error}</ErrorText>
-        <button className="btn-primary" disabled={busy}>Corriger le stock</button>
+        {user.role === 'OWNER' && error.includes('Paramètres') && <Link className="link block" to="/parametres">Définir le code PIN</Link>}
+        <button className="btn-primary" disabled={busy}>Valider</button>
       </form>
     </Dialog>
   );

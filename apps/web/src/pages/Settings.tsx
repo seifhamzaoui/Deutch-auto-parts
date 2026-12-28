@@ -9,15 +9,20 @@ const Done = ({ children }: { children: string }) => (children ? <p role="status
 export function Settings() {
   const shop = useData<Shop>('/settings/shop');
   const [pinSaved, setPinSaved] = useState('');
+  const [stockSaved, setStockSaved] = useState('');
   return (
     <section>
       <Title>Paramètres</Title>
-      <Heading>Informations sur les factures</Heading>
+      <Heading>Informations du magasin</Heading>
       <ErrorText>{shop.error}</ErrorText>
       {shop.data && <ShopForm shop={shop.data} />}
       <Backups />
+      <Heading>Code PIN de modification du stock</Heading>
+      <p className="mb-4 max-w-2xl text-slate-600">Il est demandé à tout utilisateur qui clique sur « Modifier » dans le stock.</p>
+      <PinForm path="/settings/stock-pin" onSaved={() => setStockSaved('Code PIN du stock enregistré.')} />
+      <Done>{stockSaved}</Done>
       <Heading>Code PIN du module Bénéfices</Heading>
-      <PinForm onSaved={() => setPinSaved('Code PIN enregistré.')} />
+      <PinForm path="/profits/pin" onSaved={() => setPinSaved('Code PIN enregistré.')} />
       <Done>{pinSaved}</Done>
     </section>
   );
@@ -28,7 +33,7 @@ function ShopForm({ shop }: { shop: Shop }) {
   const [saved, setSaved] = useState('');
   const { busy, error, onSubmit } = useSubmit(async (d) => {
     setSaved('');
-    await api('PUT', '/settings/shop', { name: d.get('name'), address: d.get('address'), phone: d.get('phone'), legal: d.get('legal'), footer: d.get('footer'), logo });
+    await api('PUT', '/settings/shop', { name: d.get('name'), address: d.get('address'), phone: d.get('phone'), legal: d.get('legal'), footer: d.get('footer'), formula: d.get('formula'), logo });
     setSaved('Informations enregistrées.');
   });
   return (
@@ -38,6 +43,8 @@ function ShopForm({ shop }: { shop: Shop }) {
       <Field label="Téléphone" name="phone" defaultValue={shop.phone} />
       <Field label="RC, NIF, NIS (facultatif)" name="legal" defaultValue={shop.legal} />
       <Field label="Message en bas de facture" name="footer" defaultValue={shop.footer} />
+      <label className="block"><span className="mb-1 block text-sm font-medium">Formule au centre du tableau de bord</span>
+        <textarea name="formula" className="input" dir="auto" rows={3} maxLength={1000} defaultValue={shop.formula} /></label>
       <Field label="Logo (PNG ou JPEG, 500 Ko maximum)" type="file" accept="image/png,image/jpeg" onChange={(e) => {
         const f = e.target.files?.[0];
         if (!f) return;

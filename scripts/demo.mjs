@@ -54,7 +54,7 @@ if ((await get('/info')).needsSetup) {
   await post('/journal/open', { date: new Intl.DateTimeFormat('sv-SE', { timeZone: 'Africa/Algiers' }).format(new Date()), openingFund: 3000 });
   await sale({ client: client('Client Démo A'), paid: 14300, lines: [line('Pompe à eau', 1), line('Filtre à huile', 2)] });
   const s = await sale({ client: client('Client Démo B'), paid: 5000, lines: [line('Disque de frein avant', 2)] });
-  await sale({ client: client('Garage Démo'), type: 'WORKSHOP', plate: '00000-116-31', vin: 'WDDDEMO0000000001', paid: 6800, observation: 'Montage atelier', lines: [line('Bras de suspension', 1)] });
+  await sale({ client: client('Garage Démo'), type: 'WORKSHOP', vin: 'WDDDEMO0000000001', labor: 1500, paid: 8300, observation: 'Montage atelier', lines: [line('Bras de suspension', 1)] });
   await post(`/clients/${s.client.id}/payments`, { requestId: randomUUID(), amount: 4000, observation: 'Premier versement' });
   await post('/journal/cash-outs', { amount: 500, reason: 'Transport', observation: '' });
 }

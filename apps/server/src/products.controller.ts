@@ -5,12 +5,13 @@ import {
 import type { Product, ProductReference, User } from '@prisma/client';
 import { can, CurrentUser, RequirePermission } from './auth.guard';
 import { audit, buildSearchText, D, normRef, page, paged, searchFilter, Tx } from './common';
-import { CorrectStockDto, CreateProductDto, MatchDto, ReferenceDto, UpdateProductDto } from './dto';
+import { CreateProductDto, MatchDto, PinDto, ReferenceDto, UpdateProductDto } from './dto';
 import { EventsGateway } from './events.gateway';
+import { StockPin } from './pin';
 import { PrismaService } from './prisma.service';
 
 export const seesCosts = (u: User) => can(u, 'PURCHASE_PRICES_VIEW', 'PURCHASES');
-const view = (u: User, { searchText, ...p }: Product & { references: ProductReference[] }) => {
+const view = (u: User, { searchText, costPurchaseId, ...p }: Product & { references: ProductReference[] }) => {
   const base = { ...p, references: p.references.map(({ type, value }) => ({ type, value })) };
   if (seesCosts(u)) return base;
   const { purchasePrice, finalPurchasePrice, ...rest } = base;
@@ -52,7 +53,7 @@ export const recordPrice = (tx: Tx, p: Product, userId: number) => tx.priceHisto
 
 @Controller('products')
 export class ProductsController {
-  constructor(private db: PrismaService, private events: EventsGateway) {}
+  constructor(private db: PrismaService, private events: EventsGateway, private pin: StockPin) {}
 
   @RequirePermission('STOCK_VIEW', 'STOCK_EDIT', 'SALES', 'PURCHASES')
   @Get()
@@ -67,7 +68,7 @@ export class ProductsController {
   }
 
   /** Voitures déjà saisies, proposées dans les listes. */
-  @RequirePermission('STOCK_EDIT', 'PURCHASES')
+  @RequirePermission('STOCK_EDIT', 'PURCHASES', 'SALES')
   @Get('vehicles')
   async vehicles() {
     const rows = await this.db.product.findMany({
@@ -122,13 +123,19 @@ export class ProductsController {
   @RequirePermission('STOCK_EDIT')
   @Patch(':id')
   async update(@Param('id', ParseIntPipe) id: number, @Body() dto: UpdateProductDto, @CurrentUser() me: User) {
+    await this.pin.check(dto.pin, me.id);
     const refs = cleanReferences(dto.references);
-    const { references, purchasePrice, ...data } = dto;
+    const { references, purchasePrice, pin, expected, reason, ...data } = dto;
     const product = await this.db.$transaction(async (tx) => {
       await lockCatalog(tx);
       await tx.$executeRaw`SELECT 1 FROM "Product" WHERE "id" = ${id} FOR UPDATE`;
       const before = await tx.product.findUnique({ where: { id }, include: { references: true } });
       if (!before) throw new NotFoundException('Pièce introuvable.');
+      // La quantité affichée doit encore être la bonne : une vente a pu avoir lieu entre-temps.
+      if (dto.quantity !== expected && before.quantity !== expected) {
+        throw new ConflictException(`Le stock a changé entre-temps : il en reste ${before.quantity}. Vérifiez la quantité et recommencez.`);
+      }
+      const quantity = dto.quantity === expected ? before.quantity : dto.quantity;
       const newCost = purchasePrice !== undefined && !before.purchasePrice.eq(purchasePrice);
       if (newCost && !seesCosts(me)) throw new ForbiddenException("Vous ne pouvez pas modifier le prix d'achat.");
       const dup = await findDuplicate(tx, dto.brand, refs, id);
@@ -137,18 +144,26 @@ export class ProductsController {
       const p = await tx.product.update({
         where: { id },
         data: {
-          ...data,
+          ...data, quantity,
           // Prix d'achat corrigé à la main : la part de transport connue est conservée
           ...(newCost && {
-            purchasePrice, finalPurchasePrice: D(purchasePrice).add(before.finalPurchasePrice.sub(before.purchasePrice)),
+            costPurchaseId: null, purchasePrice, finalPurchasePrice: D(purchasePrice).add(before.finalPurchasePrice.sub(before.purchasePrice)),
           }),
           searchText: buildSearchText(dto, refs.map((r) => r.value)), references: { create: refs },
         },
         include: { references: { orderBy: { id: 'asc' } } },
       });
+      if (quantity !== before.quantity) {
+        await tx.stockMovement.create({
+          data: {
+            productId: id, type: 'CORRECTION', quantity: quantity - before.quantity, quantityAfter: quantity,
+            reason: reason || 'Fiche modifiée', userId: me.id,
+          },
+        });
+      }
       if (newCost || !before.salePrice.eq(p.salePrice)) await recordPrice(tx, p, me.id);
       const snap = (x: typeof p) => ({
-        designation: x.designation, brand: x.brand, compatibleVehicles: x.compatibleVehicles, location: x.location,
+        designation: x.designation, brand: x.brand, compatibleVehicles: x.compatibleVehicles, location: x.location, quantity: x.quantity,
         purchasePrice: x.purchasePrice, salePrice: x.salePrice, references: x.references.map((r) => r.value),
       });
       await audit(tx, me.id, 'UPDATE', 'product', id, { before: snap(before), after: snap(p) });
@@ -158,25 +173,12 @@ export class ProductsController {
     return view(me, product);
   }
 
+  /** Demandé au clic sur « Modifier ». Le code est vérifié de nouveau à l'enregistrement. */
   @RequirePermission('STOCK_EDIT')
-  @Post(':id/correction')
-  @HttpCode(200)
-  async correct(@Param('id', ParseIntPipe) id: number, @Body() dto: CorrectStockDto, @CurrentUser() me: User) {
-    await this.db.$transaction(async (tx) => {
-      // La quantité affichée doit encore être la bonne : une vente a pu avoir lieu entre-temps.
-      const { count } = await tx.product.updateMany({
-        where: { id, quantity: dto.expected }, data: { quantity: dto.quantity },
-      });
-      if (!count) throw new ConflictException('Le stock a changé entre-temps. Vérifiez la quantité et recommencez.');
-      await tx.stockMovement.create({
-        data: {
-          productId: id, type: 'CORRECTION', quantity: dto.quantity - dto.expected, quantityAfter: dto.quantity,
-          reason: dto.reason, userId: me.id,
-        },
-      });
-      await audit(tx, me.id, 'CORRECT_STOCK', 'product', id, dto);
-    });
-    this.events.changed('products');
+  @Post('unlock')
+  @HttpCode(204)
+  unlock(@Body() dto: PinDto, @CurrentUser() me: User) {
+    return this.pin.check(dto.pin, me.id);
   }
 
   @RequirePermission('STOCK_VIEW', 'STOCK_EDIT')

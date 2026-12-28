@@ -36,6 +36,11 @@ type Desktop = {
   checkUpdate(): void;
   installUpdate(): void;
   onUpdate(cb: (s: UpdateState) => void): () => void;
+  printers(): Promise<{ name: string; label: string; isDefault: boolean }[]>;
+  /** Envoie la page à l'imprimante sans autre fenêtre. Rend un message en cas d'échec. */
+  print(printer: string): Promise<string>;
+  /** Demande le nom et le dossier. Rend le chemin, ou null si l'utilisateur annule. */
+  savePdf(name: string, data: ArrayBuffer): Promise<string | null>;
   connectEvents(token: string | null): void;
   onEvent(cb: (event: string, data?: unknown) => void): () => void;
 };

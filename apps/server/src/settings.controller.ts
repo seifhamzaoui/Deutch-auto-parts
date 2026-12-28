@@ -8,11 +8,12 @@ import { isAbsolute, join, resolve } from 'node:path';
 import { CurrentUser, OwnerOnly } from './auth.guard';
 import { BACKUP_NAME, createBackup, listBackups, pruneBackups, restoreBackup, writeSafely } from './backup';
 import { audit } from './common';
-import { BackupDirDto, RestoreDto, ShopDto } from './dto';
+import { BackupDirDto, RestoreDto, SetPinDto, ShopDto } from './dto';
 import { EventsGateway } from './events.gateway';
+import { StockPin } from './pin';
 import { PrismaService } from './prisma.service';
 
-const SHOP: ShopDto = { name: 'Deutsch Auto Parts', address: 'Oran, Algérie', phone: '', legal: '', footer: 'Merci de votre confiance.', logo: '' };
+const SHOP: ShopDto = { name: 'Deutsch Auto Parts', address: 'Oran, Algérie', phone: '', legal: '', footer: 'Merci de votre confiance.', formula: '', logo: '' };
 const EVERY_MS = 6 * 3600_000;
 export const localBackupDir = () => join(process.env.DAP_DATA_DIR!, 'sauvegardes');
 
@@ -23,7 +24,7 @@ export class SettingsController implements OnModuleInit, OnModuleDestroy {
   /** Dernière erreur de copie vers le support externe, affichée au propriétaire. */
   private lastError = '';
 
-  constructor(private db: PrismaService, private events: EventsGateway) {}
+  constructor(private db: PrismaService, private events: EventsGateway, private stockPin: StockPin) {}
 
   onModuleInit() {
     const check = async () => {
@@ -71,8 +72,8 @@ export class SettingsController implements OnModuleInit, OnModuleDestroy {
   }
 
   @Get('settings/shop')
-  shop() {
-    return this.get('shop', SHOP);
+  async shop() {
+    return { ...SHOP, ...(await this.get('shop', SHOP)) };
   }
 
   @OwnerOnly()
@@ -81,6 +82,14 @@ export class SettingsController implements OnModuleInit, OnModuleDestroy {
   async setShop(@Body() dto: ShopDto, @CurrentUser() me: User) {
     await this.set('shop', { ...dto }, me);
     this.events.changed('settings');
+  }
+
+  @OwnerOnly()
+  @Post('settings/stock-pin')
+  @HttpCode(204)
+  async setStockPin(@Body() dto: SetPinDto, @CurrentUser() me: User) {
+    if (!(await verify(me.passwordHash, dto.password))) throw new BadRequestException('Mot de passe incorrect.');
+    await this.stockPin.set(dto.pin, me.id);
   }
 
   @OwnerOnly()

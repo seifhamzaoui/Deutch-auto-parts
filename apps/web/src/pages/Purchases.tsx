@@ -1,52 +1,112 @@
-import { FileUp, Plus, Trash2 } from 'lucide-react';
+import { FileUp, Pencil, Plus, Printer, Trash2 } from 'lucide-react';
 import { useRef, useState } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { api } from '../api';
 import { cents, date, dateTime, money, normRef, num, parseAmount, useData, useList, uuid, type Money, type Product, type Reference } from '../lib';
-import { ErrorText, Field, Figures, Heading, Pager, Search, Table, Title } from '../ui';
+import { PrintDialog } from '../print';
+import { Combobox, ErrorText, Field, Figures, Heading, Pager, Search, Table, Title } from '../ui';
 import { fromLines, toLines, VehicleInput, VehicleList, VehicleOptions } from '../vehicles';
 import { ProductPicker } from './Stock';
 
-type Row = { id: number; date: string; supplier: string; supplierInvoice: string | null; user: string; transportTotal: Money; pieces: number; total: Money };
+type Supplier = { id: number; name: string; invoices: number; pieces: number; total: Money; last: string };
+/** Un fournisseur par ligne ; ses factures sont dans sa fiche. */
 export function Purchases() {
-  const list = useList<Row>('/purchases');
+  const list = useList<Supplier>('/purchases/by-supplier');
   return (
     <section>
       <Title actions={<Link className="btn-primary" to="/achats/nouveau"><Plus size={18} /> Nouvel achat</Link>}>Achats et arrivages</Title>
       <Search value={list.q} onChange={list.setQ} placeholder="Fournisseur ou numéro de facture" />
       <ErrorText>{list.error}</ErrorText>
-      <Table rows={list.rows} empty="Aucun achat trouvé." columns={[
-        { head: 'Date', cell: (r) => <Link className="link" to={`/achats/${r.id}`}>{dateTime(r.date)}</Link> },
-        { head: 'Fournisseur', cell: (r) => r.supplier }, { head: 'Facture fournisseur', cell: (r) => r.supplierInvoice }, { head: 'Par', cell: (r) => r.user },
-        { head: 'Pièces', num: true, cell: (r) => r.pieces }, { head: 'Transport', num: true, cell: (r) => money(r.transportTotal) },
-        { head: 'Total achat', num: true, cell: (r) => money(r.total) },
+      <Table rows={list.rows} empty="Aucun fournisseur trouvé." columns={[
+        { head: 'Fournisseur', cell: (r) => <Link className="link font-medium" to={`/achats/fournisseur/${r.id}`}>{r.name}</Link> },
+        { head: 'Factures', num: true, cell: (r) => r.invoices }, { head: 'Pièces', num: true, cell: (r) => r.pieces },
+        { head: 'Total des achats', num: true, cell: (r) => money(r.total) }, { head: 'Dernier achat', cell: (r) => date(r.last) },
       ]} />
       <Pager {...list} />
     </section>
   );
 }
 
+type Row = { id: number; date: string; supplierInvoice: string | null; user: string; transportTotal: Money; pieces: number; total: Money };
+export function SupplierDetail() {
+  const { id } = useParams();
+  const supplier = useData<Supplier>(`/purchases/suppliers/${id}`);
+  const list = useList<Row>(`/purchases?supplier=${id}`);
+  const s = supplier.data;
+  if (!s) return <><ErrorText>{supplier.error}</ErrorText>{supplier.error ? <Link className="link" to="/achats">Retour aux achats</Link> : 'Chargement…'}</>;
+  return (
+    <section>
+      <Title actions={<Link className="btn-secondary" to="/achats">Tous les fournisseurs</Link>}>{s.name}</Title>
+      <Figures items={[
+        { label: 'Total des achats', value: money(s.total), strong: true }, { label: 'Factures', value: s.invoices }, { label: 'Pièces achetées', value: s.pieces },
+        { label: 'Dernier achat', value: date(s.last) },
+      ]} />
+      <Search value={list.q} onChange={list.setQ} placeholder="Numéro de facture" />
+      <ErrorText>{list.error}</ErrorText>
+      <Table rows={list.rows} empty="Aucune facture trouvée." columns={[
+        { head: 'Date', cell: (r) => <Link className="link" to={`/achats/${r.id}`}>{dateTime(r.date)}</Link> },
+        { head: 'Facture fournisseur', cell: (r) => r.supplierInvoice }, { head: 'Par', cell: (r) => r.user },
+        { head: 'Pièces', num: true, cell: (r) => r.pieces }, { head: 'Transport', num: true, cell: (r) => money(r.transportTotal) },
+        { head: 'Total achat', num: true, cell: (r) => money(r.total) },
+        { head: 'Actions', cell: (r) => <Actions id={r.id} className="link inline-flex items-center gap-1" onDeleted={() => { void list.reload(); void supplier.reload(); }} /> },
+      ]} />
+      <Pager {...list} />
+    </section>
+  );
+}
+
+/** Modifier, supprimer ou imprimer une facture d'achat, depuis la liste ou son détail. */
+function Actions({ id, className, onDeleted }: { id: number; className: string; onDeleted: () => void }) {
+  const [doc, setDoc] = useState<Detail | null>(null);
+  const [error, setError] = useState('');
+  const run = async (action: () => Promise<void>) => {
+    setError('');
+    try { await action(); } catch (e) { setError((e as Error).message); }
+  };
+  return (
+    <>
+      <span className="flex flex-wrap gap-x-4 gap-y-1">
+        <Link className={className} to={`/achats/${id}/modifier`}><Pencil size={16} /> Modifier</Link>
+        <button className={className} onClick={() => void run(async () => {
+          if (!confirm('Supprimer cette facture d’achat ? Ses pièces seront retirées du stock et les prix de revient recalculés.')) return;
+          await api('DELETE', `/purchases/${id}`);
+          onDeleted();
+        })}><Trash2 size={16} /> Supprimer</button>
+        <button className={className} onClick={() => void run(async () => setDoc(await api<Detail>('GET', `/purchases/${id}`)))}><Printer size={16} /> Imprimer</button>
+      </span>
+      {error && <div className="mt-2 max-w-md whitespace-normal"><ErrorText>{error}</ErrorText></div>}
+      {doc && <PrintDialog title={`Achat n° ${id}`} file={`Achat ${id} ${doc.supplier}`} make={(m, shop) => m.purchaseA4(doc, shop)} onClose={() => setDoc(null)} />}
+    </>
+  );
+}
+
 type Detail = {
-  id: number; date: string; supplier: string; supplierInvoice: string | null; user: string; transportTotal: Money; transportUnallocated: Money;
-  lines: { id: number; designation: string; brand: string; quantity: number; unitPrice: Money; unitTransport: Money; finalUnitPrice: Money; salePrice: Money }[];
+  id: number; date: string; supplier: string; supplierId: number; supplierInvoice: string | null; user: string; transportTotal: Money; transportUnallocated: Money;
+  lines: {
+    id: number; productId: number; designation: string; brand: string; compatibleVehicles: string; location: string; references: Reference[];
+    quantity: number; unitPrice: Money; unitTransport: Money; finalUnitPrice: Money; salePrice: Money;
+  }[];
 };
 export function PurchaseDetail() {
+  const navigate = useNavigate();
   const { data: d, error } = useData<Detail>(`/purchases/${useParams().id}`);
-  const isNew = useSearchParams()[0].has('nouveau');
+  const [params] = useSearchParams();
   if (!d) return <><ErrorText>{error}</ErrorText>{!error && 'Chargement…'}</>;
   return (
     <section>
-      {isNew && <p role="status" className="mb-4 rounded-md bg-green-50 px-3 py-2 text-green-900">
+      {params.has('nouveau') && <p role="status" className="mb-4 rounded-md bg-green-50 px-3 py-2 text-green-900">
         Arrivage enregistré : {d.lines.reduce((n, l) => n + l.quantity, 0)} pièce(s) ajoutée(s) au stock. <Link className="link" to="/stock">Voir le stock</Link></p>}
-      <Title>Achat du {date(d.date)}, {d.supplier}</Title>
-      <p className="mb-4 text-slate-600">Enregistré par {d.user}{d.supplierInvoice && `. Facture fournisseur ${d.supplierInvoice}`}</p>
+      {params.has('modifiee') && <p role="status" className="mb-4 rounded-md bg-green-50 px-3 py-2 text-green-900">Facture modifiée. Le stock et les prix de revient sont à jour.</p>}
+      <Title actions={<Actions id={d.id} className="btn-secondary" onDeleted={() => navigate('/achats', { replace: true })} />}>Achat du {date(d.date)}, {d.supplier}</Title>
+      <p className="mb-4 text-slate-600">Enregistré par {d.user}{d.supplierInvoice && `. Facture fournisseur ${d.supplierInvoice}`}. <Link className="link" to={`/achats/fournisseur/${d.supplierId}`}>Toutes les factures de ce fournisseur</Link></p>
       <Figures items={[
         { label: 'Total des pièces', value: money(d.lines.reduce((n, l) => n + num(l.unitPrice) * l.quantity, 0)), strong: true },
         { label: 'Transport', value: money(d.transportTotal) },
         ...(num(d.transportUnallocated) ? [{ label: 'Transport non attribué', value: money(d.transportUnallocated) }] : []),
       ]} />
       <Table rows={d.lines} empty="" columns={[
-        { head: 'Désignation', cell: (l) => l.designation }, { head: 'Marque', cell: (l) => l.brand }, { head: 'Quantité', num: true, cell: (l) => l.quantity },
+        { head: 'Désignation', cell: (l) => l.designation }, { head: 'Références', cell: (l) => l.references.map((r) => r.value).join(', ') }, { head: 'Marque', cell: (l) => l.brand },
+        { head: 'Quantité', num: true, cell: (l) => l.quantity },
         { head: "Prix d'achat", num: true, cell: (l) => money(l.unitPrice) }, { head: 'Transport / pièce', num: true, cell: (l) => money(l.unitTransport) },
         { head: 'Achat final', num: true, cell: (l) => <strong>{money(l.finalUnitPrice)}</strong> }, { head: 'Prix de vente', num: true, cell: (l) => money(l.salePrice) },
       ]} />
@@ -55,7 +115,7 @@ export function PurchaseDetail() {
 }
 
 type Line = {
-  key: string; productId?: number; designation: string; compatibleVehicles: string; brand: string; references: Reference[]; quantity: string;
+  key: string; id?: number; productId?: number; designation: string; compatibleVehicles: string; brand: string; references: Reference[]; quantity: string;
   unitPrice: string; salePrice: string; location: string; known?: Product; choices?: Product[]; check?: boolean;
 };
 const empty = (): Line => ({
@@ -70,13 +130,25 @@ const attach = (l: Line, p: Product): Line => ({
 });
 
 export function NewPurchase() {
+  return <PurchaseForm />;
+}
+export function EditPurchase() {
+  const { data: d, error } = useData<Detail>(`/purchases/${useParams().id}`);
+  if (!d) return <><ErrorText>{error}</ErrorText>{!error && 'Chargement…'}</>;
+  return <PurchaseForm key={d.id} purchase={d} />;
+}
+
+function PurchaseForm({ purchase: old }: { purchase?: Detail }) {
   const navigate = useNavigate();
   const suppliers = useData<string[]>('/purchases/suppliers');
-  const [supplier, setSupplier] = useState('');
-  const [supplierInvoice, setInvoice] = useState('');
-  const [lines, setLines] = useState<Line[]>([]);
-  const [hasTransport, setHasTransport] = useState(false);
-  const [transport, setTransport] = useState('');
+  const [supplier, setSupplier] = useState(old?.supplier ?? '');
+  const [supplierInvoice, setInvoice] = useState(old?.supplierInvoice ?? '');
+  const [lines, setLines] = useState<Line[]>(() => old?.lines.map((l) => ({
+    key: uuid(), id: l.id, productId: l.productId, designation: l.designation, compatibleVehicles: toLines(l.compatibleVehicles), brand: l.brand, references: l.references,
+    quantity: String(l.quantity), unitPrice: String(num(l.unitPrice)), salePrice: String(num(l.salePrice)), location: l.location,
+  })) ?? []);
+  const [hasTransport, setHasTransport] = useState(num(old?.transportTotal) > 0);
+  const [transport, setTransport] = useState(num(old?.transportTotal) ? String(num(old?.transportTotal)) : '');
   const [status, setStatus] = useState('');
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
@@ -139,14 +211,14 @@ export function NewPurchase() {
     if (problem) return setError(problem);
     setError(''); setBusy(true);
     try {
-      const r = await api<{ id: number }>('POST', '/purchases', {
-        requestId: requestId.current, supplier, supplierInvoice, transportTotal: total,
+      const r = await api<{ id: number }>(old ? 'PUT' : 'POST', `/purchases${old ? `/${old.id}` : ''}`, {
+        ...(!old && { requestId: requestId.current }), supplier, supplierInvoice, transportTotal: total,
         lines: lines.map((l) => ({
-          productId: l.productId, designation: l.designation, compatibleVehicles: fromLines(l.compatibleVehicles), brand: l.brand, location: l.location,
+          id: l.id, productId: l.productId, designation: l.designation, compatibleVehicles: fromLines(l.compatibleVehicles), brand: l.brand, location: l.location,
           references: l.references.filter((x) => x.value.trim()), quantity: Number(l.quantity), unitPrice: parseAmount(l.unitPrice), salePrice: parseAmount(l.salePrice),
         })),
       });
-      navigate(`/achats/${r.id}?nouveau=1`, { replace: true });
+      navigate(`/achats/${r.id}?${old ? 'modifiee' : 'nouveau'}=1`, { replace: true });
     } catch (e) {
       setError((e as Error).message);
       setBusy(false);
@@ -158,10 +230,10 @@ export function NewPurchase() {
       <Title actions={<>
         <input ref={file} type="file" accept="application/pdf" hidden onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ''; if (f) void importPdf(f); }} />
         <button className="btn-secondary" disabled={busy} onClick={() => file.current?.click()}><FileUp size={18} /> Importer une facture</button>
-      </>}>Nouvel achat</Title>
+        {old && <Link className="btn-secondary" to={`/achats/${old.id}`}>Annuler</Link>}
+      </>}>{old ? `Modifier l'achat du ${date(old.date)}` : 'Nouvel achat'}</Title>
       <div className="mb-6 grid max-w-3xl gap-4 sm:grid-cols-2">
-        <Field label="Fournisseur" list="suppliers" value={supplier} onChange={(e) => setSupplier(e.target.value)} />
-        <datalist id="suppliers">{suppliers.data?.map((s) => <option key={s} value={s} />)}</datalist>
+        <Combobox label="Fournisseur" value={supplier} onChange={setSupplier} options={suppliers.data?.map((s) => ({ id: s, label: s }))} onPick={(o) => setSupplier(o.label)} empty="Aucun fournisseur enregistré." />
         <Field label="N° de facture fournisseur (facultatif)" value={supplierInvoice} onChange={(e) => setInvoice(e.target.value)} />
       </div>
       {status && <p role="status" className="mb-4">{status}</p>}
@@ -210,9 +282,10 @@ export function NewPurchase() {
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             Total : <strong>{money((pieces || 0) + (total || 0))}</strong>
-            {lines.length > 0 && <p className="text-sm text-amber-900">{lines.length} pièce(s) en attente, pas encore dans le stock.</p>}
+            {old ? <p className="text-sm text-amber-900">Le stock et les prix de revient seront recalculés à l'enregistrement.</p>
+              : lines.length > 0 && <p className="text-sm text-amber-900">{lines.length} pièce(s) en attente, pas encore dans le stock.</p>}
           </div>
-          <button className="btn-primary" disabled={busy || !lines.length} onClick={() => void save()}>Valider et ajouter au stock</button>
+          <button className="btn-primary" disabled={busy || !lines.length} onClick={() => void save()}>{old ? 'Enregistrer les modifications' : 'Valider et ajouter au stock'}</button>
         </div>
       </div>
     </section>
@@ -233,7 +306,7 @@ function LineRow({ line: l, n, unit, set, attachTo, remove }: {
       <td className={`${cell} pt-4!`}>{n}</td>
       <td className={cell}>
         {l.known ? <div className="w-48 pt-1.5 font-medium">{l.designation}</div> : input('Désignation', 'designation', 'w-48!', { maxLength: 200, autoFocus: !l.designation })}
-        <div className={`mt-1 text-sm ${l.known ? 'text-green-800' : 'text-slate-600'}`}>{l.known ? `Déjà en stock : ${l.known.quantity}` : 'Nouvelle fiche'}</div>
+        <div className={`mt-1 text-sm ${l.known ? 'text-green-800' : 'text-slate-600'}`}>{l.known ? `Déjà en stock : ${l.known.quantity}` : l.id ? 'Fiche du stock' : 'Nouvelle fiche'}</div>
         {l.check && <div className="text-sm text-amber-900">Lecture incertaine : à vérifier</div>}
         {l.known && <button className="link text-sm" onClick={() => set({ productId: undefined, known: undefined })}>Créer une nouvelle fiche</button>}
         {l.choices && <div className="w-48 text-sm">Référence déjà connue. Même pièce ?{l.choices.map((p) => (

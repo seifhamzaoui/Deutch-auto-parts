@@ -13,6 +13,9 @@ contextBridge.exposeInMainWorld('desktop', {
     ipcRenderer.on('update', listener);
     return () => { ipcRenderer.removeListener('update', listener); };
   },
+  printers: () => ipcRenderer.invoke('print:list'),
+  print: (printer: string) => ipcRenderer.invoke('print:page', printer),
+  savePdf: (name: string, data: ArrayBuffer) => ipcRenderer.invoke('pdf:save', name, data),
   connectEvents: (token: string | null) => ipcRenderer.send('events:connect', token),
   onEvent: (cb: (event: string, data?: unknown) => void) => {
     const listener = (_: IpcRendererEvent, event: string, data?: unknown) => cb(event, data);
