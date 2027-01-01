@@ -1,28 +1,22 @@
 import {
-  BadRequestException, Body, ConflictException, Controller, ForbiddenException, Get, HttpCode, HttpException,
-  Param, Post, Query, Req,
+  BadRequestException, Body, ConflictException, Controller, Get, HttpCode, Param, Post, Query, UseGuards,
 } from '@nestjs/common';
-import { hash, verify } from '@node-rs/argon2';
 import { Prisma, User } from '@prisma/client';
-import { AuthedRequest, can, CurrentUser, OwnerOnly } from './auth.guard';
-import { hashToken } from './auth.service';
+import { can, CurrentUser, OwnerOnly } from './auth.guard';
 import { accounts, balanceOf } from './clients.controller';
 import { assertDayOpen, audit, D, page, paged, parseDay, period, sum, today, Tx } from './common';
-import { CashOutDto, CloseDayDto, OpenDayDto, PinDto, SetPinDto } from './dto';
+import { CARD, CashOutDto, CloseDayDto, OpenDayDto } from './dto';
 import { EventsGateway } from './events.gateway';
+import { PinGuard } from './pin';
 import { PrismaService } from './prisma.service';
-
-const PIN_MINUTES = 15;
 
 /** Journal d'une période : sert au jour, à la clôture et au journal périodique. */
 async function journal(tx: Tx, from: string, to: string) {
   const date = period(from, to);
   const [sales, returns, payments, cashOuts, days] = await Promise.all([
-    tx.sale.findMany({ where: { date }, include: { client: true, lines: true }, orderBy: [{ date: 'asc' }, { id: 'asc' }] }),
-    tx.saleReturn.findMany({
-      where: { date }, include: { sale: { include: { client: true } }, lines: { include: { saleLine: true } } }, orderBy: { id: 'asc' },
-    }),
-    tx.payment.findMany({ where: { date }, include: { client: true }, orderBy: { id: 'asc' } }),
+    tx.sale.findMany({ where: { date }, include: { client: true }, orderBy: [{ date: 'asc' }, { id: 'asc' }] }),
+    tx.saleReturn.findMany({ where: { date }, include: { sale: { include: { client: true } } }, orderBy: { id: 'asc' } }),
+    tx.payment.findMany({ where: { date }, include: { client: true, sale: true }, orderBy: { id: 'asc' } }),
     tx.cashOut.findMany({ where: { date }, include: { user: true }, orderBy: { id: 'asc' } }),
     tx.cashDay.findMany({ where: { date: { gte: parseDay(from), lte: parseDay(to) } } }),
   ]);
@@ -30,42 +24,51 @@ async function journal(tx: Tx, from: string, to: string) {
   const saleRows = sales.map((s) => {
     const parts = s.total.sub(s.labor);
     const paid = Prisma.Decimal.min(s.paidAtSale, parts);
-    return {
-      id: s.id, invoiceNo: s.invoiceNo, date: s.date, client: s.client.name, total: parts, paid,
-      remaining: parts.sub(paid), profit: parts.sub(sum(s.lines.map((l) => l.unitCost.mul(l.quantity)))),
-    };
+    return { id: s.id, invoiceNo: s.invoiceNo, date: s.date, client: s.client.name, method: s.paymentMethod, total: parts, paid, remaining: parts.sub(paid) };
   });
   const laborRows = sales.filter((s) => s.labor.gt(0)).map((s) => {
     const paid = Prisma.Decimal.max(0, s.paidAtSale.sub(s.total.sub(s.labor)));
-    return { id: s.id, invoiceNo: s.invoiceNo, date: s.date, client: s.client.name, amount: s.labor, paid, remaining: s.labor.sub(paid) };
+    return {
+      id: s.id, invoiceNo: s.invoiceNo, date: s.date, client: s.client.name, observation: s.observation, amount: s.labor, paid, remaining: s.labor.sub(paid),
+    };
   });
   const returnRows = returns.map((r) => ({
-    id: r.id, invoiceNo: r.sale.invoiceNo, date: r.date, client: r.sale.client.name, amount: r.amount, refunded: r.refunded,
-    reason: r.reason, profit: sum(r.lines.map((l) => l.saleLine.unitCost.mul(l.quantity))).sub(r.amount),
+    id: r.id, saleId: r.saleId, invoiceNo: r.sale.invoiceNo, date: r.date, client: r.sale.client.name, amount: r.amount, refunded: r.refunded, reason: r.reason,
   }));
+  const paymentRows = payments.map((p) => ({
+    id: p.id, date: p.date, client: p.client.name, amount: p.amount, method: p.paymentMethod, saleId: p.saleId, invoiceNo: p.sale?.invoiceNo ?? null,
+  }));
+  // Total passé au terminal, main-d'œuvre comprise : il se compare au relevé du TPE
+  const cardRows = [
+    ...sales.filter((s) => s.paymentMethod === CARD && s.paidAtSale.gt(0))
+      .map((s) => ({ id: `s${s.id}`, origin: 'Vente', date: s.date, client: s.client.name, saleId: s.id as number | null, invoiceNo: s.invoiceNo as string | null, amount: s.paidAtSale })),
+    ...paymentRows.filter((p) => p.method === CARD).map(({ id, method, ...p }) => ({ ...p, id: `p${id}`, origin: 'Versement' })),
+  ].sort((a, b) => +a.date - +b.date);
+  const offCard = <T extends { method: string }>(xs: T[]) => xs.filter((x) => x.method !== CARD);
   const t = {
     openingFund: sum(days.map((d) => d.openingFund)),
     sales: sum(saleRows.map((s) => s.total)), collected: sum(saleRows.map((s) => s.paid)),
     credits: sum(saleRows.map((s) => s.remaining)), payments: sum(payments.map((p) => p.amount)),
     cashOuts: sum(cashOuts.map((c) => c.amount)), returns: sum(returnRows.map((r) => r.amount)),
     refunds: sum(returnRows.map((r) => r.refunded)),
-    profit: sum([...saleRows, ...returnRows].map((x) => x.profit)),
-    labor: sum(laborRows.map((l) => l.amount)), laborCollected: sum(laborRows.map((l) => l.paid)),
+    labor: sum(laborRows.map((l) => l.amount)), card: sum(cardRows.map((c) => c.amount)),
+    cashCollected: sum([...offCard(saleRows).map((s) => s.paid), ...offCard(paymentRows).map((p) => p.amount)]),
   };
   return {
-    sales: saleRows, labor: laborRows, returns: returnRows,
-    payments: payments.map((p) => ({ id: p.id, date: p.date, client: p.client.name, amount: p.amount })),
+    sales: saleRows, labor: laborRows, returns: returnRows, payments: paymentRows, cards: cardRows,
     cashOuts: cashOuts.map((c) => ({
       id: c.id, date: c.date, amount: c.amount, reason: c.reason, observation: c.observation, user: c.user.fullName,
     })),
-    totals: { ...t, realCollected: t.collected.add(t.laborCollected).add(t.payments) },
-    theoreticalCash: t.openingFund.add(t.collected).add(t.laborCollected).add(t.payments).sub(t.cashOuts).sub(t.refunds),
+    totals: t,
+    // Ni main-d'œuvre, ni carte
+    theoreticalCash: t.openingFund.add(t.cashCollected).sub(t.cashOuts).sub(t.refunds),
   };
 }
 
 const lockDay = (tx: Tx, date: string) => tx.$executeRaw`SELECT 1 FROM "CashDay" WHERE "date" = ${date}::date FOR UPDATE`;
 
 @OwnerOnly()
+@UseGuards(PinGuard)
 @Controller('journal')
 export class JournalController {
   constructor(private db: PrismaService, private events: EventsGateway) {}
@@ -80,6 +83,8 @@ export class JournalController {
         difference: day.closedAt ? day.countedCash!.sub(day.theoreticalCash!) : null,
       },
       ...(await journal(this.db, date, date)),
+      // Une journée clôturée garde la caisse théorique calculée à sa clôture
+      ...(day?.closedAt && { theoreticalCash: day.theoreticalCash! }),
     };
   }
 
@@ -163,56 +168,13 @@ export class JournalController {
 }
 
 @OwnerOnly()
+@UseGuards(PinGuard)
 @Controller('profits')
 export class ProfitsController {
-  private failures = 0;
-  private lockedUntil = 0;
   constructor(private db: PrismaService) {}
 
-  private async unlocked(req: AuthedRequest) {
-    const s = await this.db.session.findUnique({ where: { tokenHash: hashToken(req.token) } });
-    return !!s?.profitUntil && s.profitUntil > new Date();
-  }
-
-  @Get('status')
-  async status(@Req() req: AuthedRequest) {
-    return { hasPin: !!req.user.profitPinHash, unlocked: await this.unlocked(req) };
-  }
-
-  @Post('pin')
-  @HttpCode(204)
-  async setPin(@Body() dto: SetPinDto, @CurrentUser() me: User) {
-    if (!(await verify(me.passwordHash, dto.password))) throw new BadRequestException('Mot de passe incorrect.');
-    const profitPinHash = await hash(dto.pin);
-    await this.db.$transaction(async (tx) => {
-      await tx.user.update({ where: { id: me.id }, data: { profitPinHash } });
-      await audit(tx, me.id, 'SET_PIN', 'user', me.id);
-    });
-  }
-
-  @Post('unlock')
-  @HttpCode(204)
-  async unlock(@Body() dto: PinDto, @Req() req: AuthedRequest) {
-    if (Date.now() < this.lockedUntil) throw new HttpException('Trop de tentatives. Réessayez dans une minute.', 429);
-    if (!req.user.profitPinHash) throw new ConflictException("Choisissez d'abord un code PIN.");
-    if (++this.failures >= 5) { this.lockedUntil = Date.now() + 60_000; this.failures = 0; }
-    if (!(await verify(req.user.profitPinHash, dto.pin))) throw new BadRequestException('Code PIN incorrect.');
-    this.failures = 0;
-    this.lockedUntil = 0;
-    await this.db.session.update({
-      where: { tokenHash: hashToken(req.token) }, data: { profitUntil: new Date(Date.now() + PIN_MINUTES * 60_000) },
-    });
-  }
-
-  @Post('lock')
-  @HttpCode(204)
-  async lock(@Req() req: AuthedRequest) {
-    await this.db.session.update({ where: { tokenHash: hashToken(req.token) }, data: { profitUntil: null } });
-  }
-
   @Get()
-  async profits(@Query('from') from: string, @Query('to') to: string, @Req() req: AuthedRequest) {
-    if (!(await this.unlocked(req))) throw new ForbiddenException('Module verrouillé. Saisissez le code PIN.');
+  async profits(@Query('from') from: string, @Query('to') to: string) {
     const date = period(from, to);
     const [sales, returns] = await Promise.all([
       this.db.sale.findMany({ where: { date }, include: { lines: true } }),

@@ -1,5 +1,5 @@
 import { fold } from './lib';
-import { ChevronDown, X } from 'lucide-react';
+import { ArrowDownAZ, ChevronDown, X } from 'lucide-react';
 import { useEffect, useId, useRef, useState, type FormEvent, type InputHTMLAttributes, type ReactNode } from 'react';
 
 export function Field({ label, ...props }: { label: string } & InputHTMLAttributes<HTMLInputElement>) {
@@ -126,7 +126,7 @@ export function Search({ value, onChange, placeholder, autoFocus }: {
   );
 }
 
-export type Column<T> = { head: string; cell: (row: T) => ReactNode; num?: boolean };
+export type Column<T> = { head: string; cell: (row: T) => ReactNode; num?: boolean; sort?: { active: boolean; onClick: () => void } };
 export function Table<T extends { id: number | string }>({ rows, columns, empty }: {
   rows: T[] | undefined; columns: Column<T>[]; empty: string;
 }) {
@@ -137,7 +137,8 @@ export function Table<T extends { id: number | string }>({ rows, columns, empty 
   return (
     <div className="overflow-x-auto">
       <table className="table">
-        <thead><tr>{columns.map((c) => <th key={c.head} className={style(c)}>{c.head}</th>)}</tr></thead>
+        <thead><tr>{columns.map((c) => <th key={c.head} className={style(c)} aria-sort={c.sort?.active ? 'ascending' : undefined}>
+          {c.sort ? <button className={`inline-flex items-center gap-1 ${c.sort.active ? 'font-semibold text-brand' : 'hover:text-brand'}`} title={`Trier par ${c.head.toLowerCase()} (A → Z)`} onClick={c.sort.onClick}>{c.head} <ArrowDownAZ size={16} /></button> : c.head}</th>)}</tr></thead>
         <tbody>
           {rows.map((r) => (
             <tr key={r.id}>{columns.map((c) => <td key={c.head} className={style(c)}>{c.cell(r)}</td>)}</tr>

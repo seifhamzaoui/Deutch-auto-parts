@@ -39,7 +39,7 @@ if ((await get('/info')).needsSetup) {
     designation, brand, compatibleVehicles, quantity, unitPrice, salePrice, location,
     references: [{ type: 'OEM', value: oem }, { type: 'MANUFACTURER', value: ref }],
   });
-  await post('/purchases', { requestId: randomUUID(), supplier: 'Fournisseur Démo Alger', supplierInvoice: 'DEMO-001', transportTotal: 9000, lines: [
+  await post('/purchases', { requestId: randomUUID(), supplier: 'Fournisseur Démo Alger', supplierInvoice: 'DEMO-001', settlement: 'Comptant', transportTotal: 9000, lines: [
     part('Pompe à eau', 'Pierburg', 'Mercedes OM651', 'DEMO-651-200', 'PB-DEMO-01', 8, 9000, 12500, 'Rayon A - Étagère 2'),
     part('Filtre à huile', 'Mahle', 'VW Golf 7, Audi A3', 'DEMO-115-562', 'OX-DEMO-02', 40, 550, 900, 'Rayon B - Étagère 1'),
     part('Bras de suspension', 'Febi', 'Audi A4 B8', 'DEMO-407-151', 'FB-DEMO-03', 6, 4500, 6800, 'Rayon C - Étagère 3'),

@@ -32,12 +32,12 @@ function totals(s: Sale, withDebt: boolean): Rows {
   if (returned) rows.push(['Retours', `-${money(returned)}`]);
   if (withDebt && s.debt) {
     // Des versements ou un retour ont pu réduire le reste de cette facture depuis la vente
-    if (num(s.debt.current) !== num(s.remaining)) rows.push(['Reste de cet achat à ce jour', money(s.debt.current)]);
-    rows.push(['Anciennes dettes impayées', money(s.debt.previous)], ['Solde total restant dû', money(num(s.debt.previous) + num(s.debt.current))]);
-  }
+    if (num(s.due) !== num(s.remaining)) rows.push(['Reste de cet achat à ce jour', money(s.due)]);
+    rows.push(['Anciennes dettes impayées', money(s.debt.previous)], ['Solde total restant dû', money(num(s.debt.previous) + num(s.due))]);
+  } else if (num(s.due) !== num(s.remaining)) rows.push(['Reste à payer à ce jour', money(s.due)]);
   return rows;
 }
-const isBold = (label: string) => /^(Total|Total de cet achat|Montant restant|Solde.*|Montant versé)$/.test(label);
+const isBold = (label: string) => /^(Total|Total de cet achat|Total restant à payer|Montant restant|Solde.*|Reste à payer.*|Montant versé)$/.test(label);
 
 /** En-tête commun à tous les documents A4. */
 function header(d: jsPDF, shop: Shop, title: string, info: string[]) {
@@ -92,7 +92,7 @@ export function invoiceA4(s: Sale, shop: Shop, withDebt = false) {
 }
 
 export type PurchaseDoc = {
-  id: number; date: string; supplier: string; supplierInvoice: string | null; transportTotal: Money; transportUnallocated: Money;
+  id: number; date: string; supplier: string; supplierInvoice: string | null; transportTotal: Money; transportUnallocated: Money; settlement: string; settlementNote: string; paid: Money; remaining: Money;
   lines: { designation: string; brand: string; references: { value: string }[]; quantity: number; unitPrice: Money; finalUnitPrice: Money }[];
 };
 export function purchaseA4(p: PurchaseDoc, shop: Shop) {
@@ -103,16 +103,19 @@ export function purchaseA4(p: PurchaseDoc, shop: Shop) {
     p.lines.map((l) => [l.designation, l.brand, l.references.map((r) => r.value).join('\n'), l.quantity, money(l.unitPrice), money(l.finalUnitPrice), money(num(l.unitPrice) * l.quantity)]),
     3, { 1: 22, 2: 34, 3: 11, 4: 25, 5: 25, 6: 27 });
   const pieces = p.lines.reduce((n, l) => n + num(l.unitPrice) * l.quantity, 0);
-  sums(d, endY(d) + 5, [['Total des pièces', money(pieces)], ['Transport', money(p.transportTotal)], ['Total', money(pieces + num(p.transportTotal))]]);
+  sums(d, endY(d) + 5, [['Total des pièces', money(pieces)], ['Transport', money(p.transportTotal)], ['Total', money(pieces + num(p.transportTotal))],
+    ['Mode de règlement', p.settlement], ['Payé au fournisseur', money(p.paid)], ['Reste à payer au fournisseur', money(p.remaining)]]);
+  if (p.settlementNote) d.setFont('helvetica', 'normal').setFontSize(9.5).text(d.splitTextToSize(`Observation : ${p.settlementNote}`, 80), 15, endY(d) + 6);
   return footer(d, '');
 }
 
-export function paymentReceipt(p: { id: number; date: string; amount: Money; balanceAfter: Money; observation: string }, client: { name: string; phone: string }, shop: Shop) {
+export function paymentReceipt(p: { id: number; date: string; amount: Money; balanceAfter: Money; observation: string; invoiceNo: string | null; paymentMethod: string }, client: { name: string; phone: string }, shop: Shop) {
   const d = new jsPDF({ unit: 'mm', format: 'a4' });
   header(d, shop, 'BON DE VERSEMENT', [`N° ${p.id}`, `Date : ${date(p.date)}`]);
   const left = num(p.balanceAfter);
   sums(d, 54, [
     ['Client', client.name], ...(client.phone ? [['Téléphone', client.phone]] as Rows : []), ['Date du paiement', date(p.date)],
+    ...(p.invoiceNo ? [['Facture concernée', p.invoiceNo]] as Rows : []), ['Mode de paiement', p.paymentMethod],
     ['Montant versé', money(p.amount)], [left < 0 ? 'Avoir du client' : 'Solde restant après le paiement', money(Math.abs(left))],
     ...(p.observation ? [['Observation', p.observation]] as Rows : []),
   ], 15);
@@ -129,6 +132,30 @@ export function creditsA4(rows: { name: string; phone: string; balance: Money }[
   grid(d, 50, ['N°', 'Client', 'Téléphone', 'Crédit restant'], list.map((r, i) => [i + 1, r.name, r.phone, money(r.balance)]), 3, { 0: 14, 2: 40, 3: 45 });
   sums(d, endY(d) + 5, [['Total', money(Math.round(list.reduce((n, r) => n + num(r.balance), 0) * 100) / 100)]]);
   return footer(d, `${list.length} client(s) débiteur(s)`);
+}
+
+export type UnpaidDoc = { invoiceNo: string; date: string; total: Money; paid: Money; returned: Money; remaining: Money };
+/** Factures d'un client dont le reste dû n'est pas nul, de la plus ancienne à la plus récente. */
+export function unpaidA4(rows: UnpaidDoc[], client: { name: string; phone: string }, shop: Shop) {
+  const d = new jsPDF({ unit: 'mm', format: 'a4' });
+  header(d, shop, 'FACTURES IMPAYÉES', [`Au ${date(new Date().toISOString())}`]);
+  d.setFont('helvetica', 'bold').text(d.splitTextToSize(`Client : ${client.name}`, 170), 15, 51);
+  if (client.phone) d.setFont('helvetica', 'normal').text(`Tél. : ${client.phone}`, 15, 57);
+  const list = rows.filter((r) => num(r.remaining) > 0).sort((a, b) => a.date.localeCompare(b.date));
+  const back = list.some((r) => num(r.returned));
+  grid(d, 64, ['N° facture', 'Date', 'Montant initial', ...(back ? ['Retours'] : []), 'Total payé', 'Reste à payer'],
+    list.map((r) => [r.invoiceNo, date(r.date), money(r.total), ...(back ? [num(r.returned) ? `-${money(r.returned)}` : ''] : []), money(r.paid), money(r.remaining)]), 2);
+  sums(d, endY(d) + 5, [['Total restant à payer', money(Math.round(list.reduce((n, r) => n + num(r.remaining), 0) * 100) / 100)]]);
+  return footer(d, `${list.length} facture(s) impayée(s)`);
+}
+
+export type StockDoc = { designation: string; brand: string; references: string[]; quantity: number };
+export function stockA4(rows: StockDoc[], title: string, order: string, shop: Shop) {
+  const d = new jsPDF({ unit: 'mm', format: 'a4' });
+  header(d, shop, title, [`Imprimé le ${date(new Date().toISOString())}`, `Classé par ${order}`]);
+  grid(d, 50, ['N°', 'Désignation', 'Marque', 'Références', 'Quantité'],
+    rows.map((r, i) => [i + 1, r.designation, r.brand, r.references.join('\n'), r.quantity]), 4, { 0: 13, 2: 34, 3: 46, 4: 20 });
+  return footer(d, `${rows.length} article(s)`);
 }
 
 export function invoiceTicket(s: Sale, shop: Shop, withDebt = false) {
@@ -196,27 +223,27 @@ export function journalPdf(j: JournalData, title: string, shop: Shop, closing?: 
     });
     y = endY(d) + 9;
   };
-  part('1. Ventes de pièces', ['Date', 'Client', 'N° facture', 'Total', 'Payé', 'Restant', 'Bénéfice'],
-    j.sales.map((s) => [date(s.date), s.client, s.invoiceNo, money(s.total), money(s.paid), money(s.remaining), money(s.profit)]), 3);
+  part('1. Ventes de pièces', ['Date', 'Client', 'N° facture', 'Mode', 'Total', 'Payé', 'Restant'],
+    j.sales.map((s) => [date(s.date), s.client, s.invoiceNo, s.method, money(s.total), money(s.paid), money(s.remaining)]), 4);
   if (j.returns.length) {
-    part('Retours', ['Date', 'Client', 'N° facture', 'Valeur', 'Remboursé', 'Bénéfice'],
-      j.returns.map((r) => [date(r.date), r.client, r.invoiceNo, money(r.amount), money(r.refunded), money(r.profit)]), 3);
+    part('Retours', ['Date', 'Client', 'N° facture', 'Valeur', 'Remboursé'],
+      j.returns.map((r) => [date(r.date), r.client, r.invoiceNo, money(r.amount), money(r.refunded)]), 3);
   }
   if (j.labor.length) {
-    part("Main-d'œuvre (prestations, hors ventes de pièces)", ['Date', 'Client', 'N° facture', 'Montant', 'Payé', 'Restant'],
-      j.labor.map((l) => [date(l.date), l.client, l.invoiceNo, money(l.amount), money(l.paid), money(l.remaining)]), 3);
+    part("Main-d'œuvre (hors ventes de pièces et hors caisse)", ['Date', 'Client', 'N° facture', 'Observation', 'Montant', 'Payé', 'Restant'],
+      j.labor.map((l) => [date(l.date), l.client, l.invoiceNo, l.observation, money(l.amount), money(l.paid), money(l.remaining)]), 4);
   }
-  part('2. Versements reçus', ['Date', 'Client', 'Montant'], j.payments.map((p) => [date(p.date), p.client, money(p.amount)]), 2);
+  part('2. Versements reçus', ['Date', 'Client', 'N° facture', 'Mode', 'Montant'], j.payments.map((p) => [date(p.date), p.client, p.invoiceNo ?? '', p.method, money(p.amount)]), 4);
   part('3. Sorties de caisse', ['Date', 'Motif', 'Observation', 'Montant'], j.cashOuts.map((c) => [date(c.date), c.reason, c.observation, money(c.amount)]), 3);
-  part('4. Bénéfices par facture', ['Client', 'N° facture', 'Total payé', 'Reste à payer', 'Bénéfice'],
-    j.sales.map((s) => [s.client, s.invoiceNo, money(s.paid), money(s.remaining), money(s.profit)]), 2);
+  part('4. Encaissements par carte (hors caisse)', ['Date', 'Client', 'N° facture', 'Origine', 'Montant'],
+    j.cards.map((c) => [date(c.date), c.client, c.invoiceNo ?? '', c.origin, money(c.amount)]), 4);
   const t = j.totals;
   part('Récapitulatif', ['Désignation', 'Montant'], [
     ['Fond de caisse', money(t.openingFund)], ['Ventes de pièces', money(t.sales)], ['Encaissé sur les pièces', money(t.collected)],
-    ...(num(t.labor) ? [["Main-d'œuvre", money(t.labor)], ["Encaissé sur la main-d'œuvre", money(t.laborCollected)]] : []),
-    ['Versements reçus', money(t.payments)], ['Crédits accordés', money(t.credits)], ['Sorties de caisse', money(t.cashOuts)],
+    ['Versements reçus', money(t.payments)], ['Encaissements en caisse (hors carte)', money(t.cashCollected)], ['Encaissement par carte', money(t.card)],
+    ["Main-d'œuvre (hors caisse)", money(t.labor)], ['Crédits accordés', money(t.credits)], ['Sorties de caisse', money(t.cashOuts)],
     ...(num(t.refunds) ? [['Remboursements de retours', money(t.refunds)]] : []),
-    ['Bénéfice sur les pièces', money(t.profit)], ['Caisse théorique', money(j.theoreticalCash)],
+    ['Caisse théorique', money(j.theoreticalCash)],
     ...(closing ? [['Caisse réelle', closing.counted], ['Différence', closing.difference]] : []),
   ], 1);
   return d;

@@ -12,7 +12,7 @@ import { Dashboard } from './pages/Dashboard';
 import { OrderDrafts, SpecialOrders } from './pages/Orders';
 import { AuditLog, Journal, Profits } from './pages/Owner';
 import { EditPurchase, NewPurchase, PurchaseDetail, Purchases, SupplierDetail } from './pages/Purchases';
-import { EditSale, InvoiceDetail, Invoices, NewSale, Vehicle } from './pages/Sales';
+import { EditSale, InvoiceDetail, Invoices, NewSale, Vehicle, VehicleFile } from './pages/Sales';
 import { Settings as SettingsPage } from './pages/Settings';
 import { Stock } from './pages/Stock';
 import { Updates, useUpdate } from './pages/Updates';
@@ -102,6 +102,7 @@ export function Shell({ user, online, revision, onLogout }: Props) {
               <Route path="/factures" element={<Invoices />} />
               <Route path="/factures/:id" element={<InvoiceDetail />} />
               <Route path="/vehicule" element={<Vehicle />} />
+              <Route path="/vehicule/:vin" element={<VehicleFile />} />
             </>}
             {can(user, 'CLIENTS', 'CREDITS') && <>
               <Route path="/clients" element={<Clients />} />

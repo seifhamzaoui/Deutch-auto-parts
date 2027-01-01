@@ -9,7 +9,6 @@ const Done = ({ children }: { children: string }) => (children ? <p role="status
 export function Settings() {
   const shop = useData<Shop>('/settings/shop');
   const [pinSaved, setPinSaved] = useState('');
-  const [stockSaved, setStockSaved] = useState('');
   return (
     <section>
       <Title>Paramètres</Title>
@@ -17,12 +16,9 @@ export function Settings() {
       <ErrorText>{shop.error}</ErrorText>
       {shop.data && <ShopForm shop={shop.data} />}
       <Backups />
-      <Heading>Code PIN de modification du stock</Heading>
-      <p className="mb-4 max-w-2xl text-slate-600">Il est demandé à tout utilisateur qui clique sur « Modifier » dans le stock.</p>
-      <PinForm path="/settings/stock-pin" onSaved={() => setStockSaved('Code PIN du stock enregistré.')} />
-      <Done>{stockSaved}</Done>
-      <Heading>Code PIN du module Bénéfices</Heading>
-      <PinForm path="/profits/pin" onSaved={() => setPinSaved('Code PIN enregistré.')} />
+      <Heading>Code PIN</Heading>
+      <p className="mb-4 max-w-2xl text-slate-600">Un seul code pour tout : modifier ou supprimer un article du stock, ouvrir le Journal et les Bénéfices.</p>
+      <PinForm onSaved={() => setPinSaved('Code PIN enregistré.')} />
       <Done>{pinSaved}</Done>
     </section>
   );

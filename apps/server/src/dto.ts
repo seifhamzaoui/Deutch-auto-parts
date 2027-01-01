@@ -6,7 +6,9 @@ import {
   IsString, IsUUID, Length, Matches, Max, MaxLength, Min, ValidateNested,
 } from 'class-validator';
 
-export const PAYMENT_METHODS = ['Espèces', 'Chèque', 'Virement', 'Carte'];
+export const CARD = 'Carte';
+export const PAYMENT_METHODS = ['Espèces', 'Chèque', 'Virement', CARD];
+export const SETTLEMENTS = ['Comptant', 'Versement', 'Crédit'];
 const Trim = () => Transform(({ value }) => (typeof value === 'string' ? value.trim() : value));
 const Username = () => Transform(({ value }) => (typeof value === 'string' ? value.trim().toLowerCase() : value));
 const PASSWORD = { message: 'Le mot de passe doit contenir entre 8 et 128 caractères.' };
@@ -79,9 +81,10 @@ export class CreateProductDto extends ProductFields {
 }
 export class UpdateProductDto extends ProductFields {
   @IsOptional() @Money("Prix d'achat") purchasePrice?: number;
-  @Quantity(0) quantity: number;
+  /** Peut être négative : ventes enregistrées avant l'arrivage */
+  @Quantity(-1_000_000) quantity: number;
   /** Quantité affichée à l'ouverture de la fiche */
-  @Quantity(0) expected: number;
+  @Quantity(-1_000_000) expected: number;
   @Text(200) reason: string;
   /** Code PIN défini par le propriétaire */
   @IsString() @MaxLength(4) pin: string;
@@ -97,10 +100,21 @@ export class UpdatePurchaseDto {
   @Required('Fournisseur') supplier: string;
   @IsOptional() @Text(100) supplierInvoice?: string;
   @Money('Transport') transportTotal: number;
+  @IsIn(SETTLEMENTS, { message: 'Choisissez le mode de règlement : Comptant, Versement ou Crédit.' }) settlement: string;
+  /** Demandé seulement pour « Versement » */
+  @IsOptional() @Money('Montant versé') paid?: number;
+  @IsOptional() @Text(500) settlementNote?: string;
   @Items(() => PurchaseLineDto, 'Ajoutez au moins une pièce.') lines: PurchaseLineDto[];
 }
 export class CreatePurchaseDto extends UpdatePurchaseDto {
   @IsUUID() requestId: string;
+}
+export class SupplierPaymentDto {
+  @IsUUID() requestId: string;
+  @PositiveMoney('Règlement') amount: number;
+  /** Facture concernée ; absente pour un règlement général */
+  @IsOptional() @IsInt() purchaseId?: number;
+  @Text(500) observation: string;
 }
 export class MatchDto {
   @IsArray() @ArrayMaxSize(500) @IsString({ each: true }) @MaxLength(80, { each: true }) references: string[];
@@ -115,11 +129,15 @@ export class ClientDto {
 export class PaymentDto {
   @IsUUID() requestId: string;
   @PositiveMoney('Versement') amount: number;
+  /** Facture concernée ; absente pour un versement général */
+  @IsOptional() @IsInt() saleId?: number;
+  @IsOptional() @IsIn(PAYMENT_METHODS, { message: 'Mode de paiement inconnu.' }) paymentMethod?: string;
   @Text(500) observation: string;
 }
 
 export class UpdatePaymentDto {
   @PositiveMoney('Versement') amount: number;
+  @IsOptional() @IsIn(PAYMENT_METHODS, { message: 'Mode de paiement inconnu.' }) paymentMethod?: string;
   @Day() date: string;
   @Text(500) observation: string;
 }

@@ -1,5 +1,5 @@
 import { Printer } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { Link } from 'react-router-dom';
 import { api } from '../api';
 import { dateTime, money, num, parseAmount, today, useData, useList, type DayJournal, type JournalData, type Money, type Shop } from '../lib';
@@ -18,12 +18,37 @@ function Tabs<T extends string>({ value, onChange, items }: { value: T; onChange
   );
 }
 
-export function Journal() {
+/** Journal et Bénéfices : même code PIN que la modification du stock. Se verrouille seul après quinze minutes. */
+function PinGate({ title, children }: { title: string; children: (lock: ReactNode) => ReactNode }) {
+  const { data, error, reload } = useData<{ hasPin: boolean; unlockedFor: number }>('/pin');
+  const unlock = useSubmit(async (d) => { await api('POST', '/pin/unlock', { pin: d.get('pin') }); await reload(); });
+  const left = data?.unlockedFor ?? 0;
+  useEffect(() => {
+    if (!left) return;
+    const t = setTimeout(() => void reload(), left + 500);
+    return () => clearTimeout(t);
+  }, [data]);
+  if (!data) return <><ErrorText>{error}</ErrorText>{!error && 'Chargement…'}</>;
+  if (left) return children(<button className="btn-secondary" onClick={async () => { await api('POST', '/pin/lock').catch(() => {}); await reload(); }}>Verrouiller</button>);
+  return (
+    <section><Title>{title}</Title>
+      {!data.hasPin ? <><p className="mb-4">Choisissez le code PIN à 4 chiffres. Il protège le Journal, les Bénéfices et la modification du stock.</p><PinForm onSaved={() => void reload()} /></> : (
+        <form onSubmit={unlock.onSubmit} className="max-w-xs space-y-4">
+          <Field label="Veuillez saisir votre code PIN" name="pin" type="password" inputMode="numeric" pattern="[0-9]{4}" maxLength={4} autoComplete="off" required autoFocus />
+          <ErrorText>{unlock.error || error}</ErrorText>
+          <button className="btn-primary" disabled={unlock.busy}>Déverrouiller</button>
+        </form>)}
+    </section>
+  );
+}
+
+export const Journal = () => <PinGate title="Journal">{(lock) => <JournalPages lock={lock} />}</PinGate>;
+function JournalPages({ lock }: { lock: ReactNode }) {
   const [tab, setTab] = useState<'day' | 'period' | 'days'>('day');
   const [day, setDay] = useState(today());
   return (
     <section>
-      <Title>Journal</Title>
+      <Title actions={lock}>Journal</Title>
       <Tabs value={tab} onChange={setTab} items={[['day', 'Journal du jour'], ['period', 'Journal périodique'], ['days', 'Historique']]} />
       {tab === 'day' && <Day date={day} setDate={setDay} />}
       {tab === 'period' && <Period />}
@@ -140,43 +165,45 @@ function CloseDay({ date, expected, onClose, onSaved }: { date: string; expected
 
 function Content({ j }: { j: JournalData }) {
   const t = j.totals;
+  const laborPart = useRef<HTMLDivElement>(null);
   const invoice = (s: { id: number; invoiceNo: string }) => <Link className="link" to={`/factures/${s.id}`}>{s.invoiceNo}</Link>;
+  const linked = (p: { saleId: number | null; invoiceNo: string | null }) => p.saleId !== null && invoice({ id: p.saleId, invoiceNo: p.invoiceNo! });
   return (
     <>
       <Figures items={[
-        { label: 'Caisse théorique', value: money(j.theoreticalCash), strong: true }, { label: 'Bénéfice sur les pièces', value: money(t.profit), strong: true },
+        { label: 'Caisse théorique', value: money(j.theoreticalCash), strong: true }, { label: 'Encaissement par carte', value: money(t.card), strong: true },
         { label: 'Ventes de pièces', value: money(t.sales) }, { label: 'Encaissé sur les pièces', value: money(t.collected) },
-        ...(num(t.labor) ? [{ label: "Main-d'œuvre", value: money(t.labor) }, { label: "Encaissé sur la main-d'œuvre", value: money(t.laborCollected) }] : []),
-        { label: 'Versements reçus', value: money(t.payments) }, { label: 'Encaissements réels', value: money(t.realCollected) },
+        { label: "Main-d'œuvre (hors caisse)", value: num(t.labor) ? <button className="text-brand hover:underline" onClick={() => laborPart.current?.scrollIntoView({ behavior: 'smooth' })}>{money(t.labor)}</button> : money(0) },
+        { label: 'Versements reçus', value: money(t.payments) }, { label: 'Encaissements en caisse (hors carte)', value: money(t.cashCollected) },
         { label: 'Crédits accordés', value: money(t.credits) }, { label: 'Sorties de caisse', value: money(t.cashOuts) },
         { label: 'Fond de caisse', value: money(t.openingFund) }, ...(num(t.refunds) ? [{ label: 'Remboursements de retours', value: money(t.refunds) }] : []),
       ]} />
       <Heading>1. Ventes de pièces</Heading>
       <Table rows={j.sales} empty="Aucune vente." columns={[
-        { head: 'Heure', cell: (s) => dateTime(s.date) }, { head: 'Client', cell: (s) => s.client }, { head: 'N° facture', cell: invoice }, { head: 'Total des pièces', num: true, cell: (s) => money(s.total) },
-        { head: 'Montant payé', num: true, cell: (s) => money(s.paid) }, { head: 'Montant restant', num: true, cell: (s) => money(s.remaining) }, { head: 'Bénéfice', num: true, cell: (s) => money(s.profit) },
+        { head: 'Heure', cell: (s) => dateTime(s.date) }, { head: 'Client', cell: (s) => s.client }, { head: 'N° facture', cell: invoice }, { head: 'Mode', cell: (s) => s.method }, { head: 'Total des pièces', num: true, cell: (s) => money(s.total) },
+        { head: 'Montant payé', num: true, cell: (s) => money(s.paid) }, { head: 'Montant restant', num: true, cell: (s) => money(s.remaining) },
       ]} />
-      {j.labor.length > 0 && <><Heading>Main-d'œuvre</Heading>
-        <p className="mb-2 text-sm text-slate-600">Revenu de prestation, suivi à part : il n'entre ni dans les ventes de pièces ni dans leur bénéfice.</p>
+      {j.labor.length > 0 && <div ref={laborPart}><Heading>Main-d'œuvre</Heading>
+        <p className="mb-2 text-sm text-slate-600">Revenu de prestation, suivi à part : il n'entre ni dans les ventes de pièces ni dans la caisse théorique.</p>
         <Table rows={j.labor} empty="" columns={[
-          { head: 'Client', cell: (l) => l.client }, { head: 'N° facture', cell: invoice }, { head: 'Montant', num: true, cell: (l) => money(l.amount) },
+          { head: 'Client', cell: (l) => l.client }, { head: 'N° facture', cell: invoice }, { head: 'Observation', cell: (l) => l.observation }, { head: 'Montant', num: true, cell: (l) => money(l.amount) },
           { head: 'Payé', num: true, cell: (l) => money(l.paid) }, { head: 'Restant', num: true, cell: (l) => money(l.remaining) },
-        ]} /></>}
+        ]} /></div>}
       {j.returns.length > 0 && <><Heading>Retours</Heading>
         <Table rows={j.returns} empty="" columns={[
           { head: 'Client', cell: (r) => r.client }, { head: 'N° facture', cell: (r) => r.invoiceNo }, { head: 'Motif', cell: (r) => r.reason }, { head: 'Valeur', num: true, cell: (r) => money(r.amount) },
-          { head: 'Remboursé', num: true, cell: (r) => money(r.refunded) }, { head: 'Effet sur le bénéfice', num: true, cell: (r) => money(r.profit) },
+          { head: 'Remboursé', num: true, cell: (r) => money(r.refunded) },
         ]} /></>}
       <Heading>2. Versements reçus</Heading>
       <Table rows={j.payments} empty="Aucun versement." columns={[
-        { head: 'Client', cell: (p) => p.client }, { head: 'Date', cell: (p) => dateTime(p.date) }, { head: 'Montant versé', num: true, cell: (p) => money(p.amount) }]} />
+        { head: 'Client', cell: (p) => p.client }, { head: 'Date', cell: (p) => dateTime(p.date) }, { head: 'N° facture', cell: (p) => linked(p) }, { head: 'Mode', cell: (p) => p.method }, { head: 'Montant versé', num: true, cell: (p) => money(p.amount) }]} />
       <Heading>3. Sorties de caisse</Heading>
       <Table rows={j.cashOuts} empty="Aucune sortie de caisse." columns={[
         { head: 'Date', cell: (c) => dateTime(c.date) }, { head: 'Motif', cell: (c) => c.reason }, { head: 'Observation', cell: (c) => c.observation }, { head: 'Montant', num: true, cell: (c) => money(c.amount) }]} />
-      <Heading>4. Bénéfices par facture</Heading>
-      <Table rows={j.sales} empty="Aucune vente." columns={[
-        { head: 'Client', cell: (s) => s.client }, { head: 'N° facture', cell: invoice }, { head: 'Total payé', num: true, cell: (s) => money(s.paid) },
-        { head: 'Reste à payer', num: true, cell: (s) => money(s.remaining) }, { head: 'Bénéfice', num: true, cell: (s) => <strong>{money(s.profit)}</strong> }]} />
+      <Heading>4. Encaissements par carte</Heading>
+      <Table rows={j.cards} empty="Aucun encaissement par carte." columns={[
+        { head: 'Client', cell: (c) => c.client }, { head: 'Date', cell: (c) => dateTime(c.date) }, { head: 'N° facture', cell: (c) => linked(c) },
+        { head: 'Origine', cell: (c) => c.origin }, { head: 'Montant', num: true, cell: (c) => <strong>{money(c.amount)}</strong> }]} />
     </>
   );
 }
@@ -221,29 +248,12 @@ function Days({ onOpen }: { onOpen: (d: string) => void }) {
   );
 }
 
-export function Profits() {
-  const status = useData<{ hasPin: boolean; unlocked: boolean }>('/profits/status');
-  const unlock = useSubmit(async (d) => { await api('POST', '/profits/unlock', { pin: d.get('pin') }); await status.reload(); });
-  if (!status.data) return <><ErrorText>{status.error}</ErrorText>{!status.error && 'Chargement…'}</>;
-  if (!status.data.hasPin) return <section><Title>Bénéfices</Title><p className="mb-4">Choisissez un code PIN à 4 chiffres pour protéger ce module.</p><PinForm path="/profits/pin" onSaved={() => void status.reload()} /></section>;
-  if (!status.data.unlocked) {
-    return (
-      <section><Title>Bénéfices</Title>
-        <form onSubmit={unlock.onSubmit} className="max-w-xs space-y-4">
-          <Field label="Code PIN" name="pin" type="password" inputMode="numeric" pattern="[0-9]{4}" maxLength={4} autoComplete="off" required autoFocus />
-          <ErrorText>{unlock.error}</ErrorText>
-          <button className="btn-primary" disabled={unlock.busy}>Déverrouiller</button>
-        </form></section>
-    );
-  }
-  return <ProfitReport onLock={async () => { await api('POST', '/profits/lock').catch(() => {}); await status.reload(); }} />;
-}
+export const Profits = () => <PinGate title="Bénéfices">{(lock) => <ProfitReport lock={lock} />}</PinGate>;
 
 type ProfitRow = { productId: number; designation: string; reference: string; unitCost: Money; unitPrice: Money; unitProfit: Money; quantity: number; profit: Money };
-function ProfitReport({ onLock }: { onLock: () => Promise<void> }) {
+function ProfitReport({ lock }: { lock: ReactNode }) {
   const [r, setR] = useState({ from: monthStart(), to: today() });
   const { data: d, error } = useData<{ rows: ProfitRow[]; gross: Money; discounts: Money; total: Money }>(`/profits?from=${r.from}&to=${r.to}`);
-  useEffect(() => { if (error.startsWith('Module verrouillé')) void onLock(); }, [error]);
   const month = (m: string) => {
     if (!m) return;
     const [y, n] = m.split('-').map(Number);
@@ -251,7 +261,7 @@ function ProfitReport({ onLock }: { onLock: () => Promise<void> }) {
   };
   return (
     <section>
-      <Title actions={<button className="btn-secondary" onClick={() => void onLock()}>Verrouiller</button>}>Bénéfices</Title>
+      <Title actions={lock}>Bénéfices</Title>
       <div className="mb-6 flex flex-wrap items-end gap-3">
         <label><span className="mb-1 block text-sm font-medium">Mois</span><input type="month" className="input" max={today().slice(0, 7)} value={r.from.slice(0, 7)} onChange={(e) => month(e.target.value)} /></label>
         <span className="pb-2 text-slate-600">ou</span><Range value={r} onChange={setR} />
@@ -270,10 +280,10 @@ function ProfitReport({ onLock }: { onLock: () => Promise<void> }) {
   );
 }
 
-export function PinForm({ path, onSaved }: { path: '/profits/pin' | '/settings/stock-pin'; onSaved: () => void }) {
+export function PinForm({ onSaved }: { onSaved: () => void }) {
   const { busy, error, onSubmit } = useSubmit(async (d) => {
     if (d.get('pin') !== d.get('confirm')) throw new Error('Les deux codes sont différents.');
-    await api('POST', path, { pin: d.get('pin'), password: d.get('password') });
+    await api('POST', '/settings/stock-pin', { pin: d.get('pin'), password: d.get('password') });
     onSaved();
   });
   const pin = { type: 'password', inputMode: 'numeric', pattern: '[0-9]{4}', maxLength: 4, autoComplete: 'off', required: true } as const;
@@ -289,7 +299,7 @@ export function PinForm({ path, onSaved }: { path: '/profits/pin' | '/settings/s
 }
 
 const ENTITIES: Record<string, string> = {
-  product: 'Pièces', purchase: 'Achats', sale: 'Ventes', return: 'Retours', client: 'Clients', payment: 'Versements', credit: 'Crédits ajoutés', orderDraft: 'À commander', specialOrder: 'Commandes spéciales',
+  product: 'Pièces', purchase: 'Achats', sale: 'Ventes', return: 'Retours', client: 'Clients', payment: 'Versements', supplierPayment: 'Règlements fournisseurs', credit: 'Crédits ajoutés', orderDraft: 'À commander', specialOrder: 'Commandes spéciales',
   cashOut: 'Sorties de caisse', cashDay: 'Journées', user: 'Utilisateurs', setting: 'Paramètres',
 };
 const ACTIONS: Record<string, string> = {

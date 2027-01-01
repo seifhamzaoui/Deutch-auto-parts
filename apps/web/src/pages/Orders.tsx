@@ -126,7 +126,7 @@ function OrderForm({ kind, order: o, onClose, onSaved }: { kind: Kind; order: Or
           <button className="btn-secondary w-full" onClick={() => setStep('form')}>Non, c'est un nouvel article</button>
         </div></>}
       {step === 'pick' && <div className="min-h-96">
-        <ProductPicker allowEmpty onPick={pick} placeholder="Désignation, référence, marque ou véhicule" />
+        <ProductPicker onPick={pick} placeholder="Désignation, référence, marque ou véhicule" />
         <button className="link mt-4" onClick={() => setStep('form')}>Article introuvable : le saisir comme nouvel article</button></div>}
       {step === 'form' && (
         <form onSubmit={onSubmit} className="space-y-4">

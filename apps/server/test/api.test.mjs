@@ -111,12 +111,12 @@ test('blocage après 5 échecs, même en parallèle', async () => {
   assert.equal(rs.filter((r) => r.status === 429).length, 3);
 });
 
-test('base : deux ventes simultanées de la dernière pièce, une seule passe', async () => {
+test('base : deux ventes simultanées de la dernière pièce, les deux sont comptées', async () => {
   const p = await db.product.create({ data: { designation: 'Pompe à eau', quantity: 1 } });
   const sell = () => db.product.update({ where: { id: p.id }, data: { quantity: { decrement: 1 } } });
   const rs = await Promise.allSettled([sell(), sell()]);
-  assert.equal(rs.filter((r) => r.status === 'fulfilled').length, 1);
-  assert.equal((await db.product.findUnique({ where: { id: p.id } })).quantity, 0);
+  assert.equal(rs.filter((r) => r.status === 'fulfilled').length, 2);
+  assert.equal((await db.product.findUnique({ where: { id: p.id } })).quantity, -1);
 });
 
 test('base : l’historique ne peut être ni modifié ni supprimé', async () => {

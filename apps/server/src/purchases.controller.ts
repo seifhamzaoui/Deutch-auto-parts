@@ -1,10 +1,11 @@
 import {
-  Body, ConflictException, Controller, Delete, Get, HttpCode, NotFoundException, Param, ParseIntPipe, Post, Put, Query,
+  BadRequestException, Body, ConflictException, Controller, Delete, Get, HttpCode, NotFoundException, Param, ParseIntPipe, Post, Put, Query,
 } from '@nestjs/common';
 import { Prisma, User } from '@prisma/client';
 import { CurrentUser, RequirePermission } from './auth.guard';
 import { audit, buildSearchText, containsText, D, fold, isDuplicateRequest, like, page, paged, sum, Tx } from './common';
-import { CreatePurchaseDto, PurchaseLineDto, UpdatePurchaseDto } from './dto';
+import { settle } from './clients.controller';
+import { CreatePurchaseDto, PurchaseLineDto, SupplierPaymentDto, UpdatePurchaseDto } from './dto';
 import { EventsGateway } from './events.gateway';
 import { PrismaService } from './prisma.service';
 import { cleanReferences, findDuplicate, lockCatalog, recordPrice } from './products.controller';
@@ -26,6 +27,18 @@ async function supplierFor(tx: Tx, name: string) {
   return known ?? tx.supplier.create({ data: { name: name.replace(/\s+/g, ' ') } });
 }
 
+/** Montant dû au fournisseur : les pièces. Le transport est payé à part, au transporteur. */
+const totalOf = (lines: { unitPrice: Prisma.Decimal.Value; quantity: number }[]) => sum(lines.map((l) => D(l.unitPrice).mul(l.quantity)));
+function paidFor(dto: UpdatePurchaseDto) {
+  const total = totalOf(dto.lines);
+  if (dto.settlement === 'Comptant') return total;
+  if (dto.settlement === 'Crédit') return D(0);
+  if (!dto.paid) throw new BadRequestException('Indiquez le montant versé.');
+  if (total.lt(dto.paid)) throw new BadRequestException(`Le montant versé dépasse le total de la facture (${total.toFixed(2)} DA).`);
+  return D(dto.paid);
+}
+const key = (id: number) => `purchase-${id}`;
+
 type Item = { id: number; line: PurchaseLineDto };
 const withLines = { supplier: true, lines: { orderBy: { id: 'asc' as const } } } satisfies Prisma.PurchaseInclude;
 type FullPurchase = Prisma.PurchaseGetPayload<{ include: typeof withLines }>;
@@ -37,19 +50,24 @@ export class PurchasesController {
 
   /** Factures d'un fournisseur. */
   @Get()
-  async list(@Query('supplier') supplier?: string, @Query('q') q = '', @Query('page') p?: string) {
+  async list(@Query('unpaid') unpaid?: string, @Query('supplier') supplier?: string, @Query('q') q = '', @Query('page') p?: string) {
+    // « unpaid » : toutes les factures du fournisseur qui ont encore un reste à payer
+    const open = unpaid && supplier ? [...(await this.due([Number(supplier) || 0]))].filter(([, left]) => left.gt(0)).map(([id]) => id) : null;
     const rows = await this.db.purchase.findMany({
       where: {
+        ...(open && { id: { in: open } }),
         ...(supplier && { supplierId: Number(supplier) || 0 }),
         ...(q && { OR: [{ supplier: { name: containsText(String(q)) } }, { supplierInvoice: containsText(String(q)) }] }),
       },
-      include: { supplier: true, user: true, lines: true }, orderBy: { id: 'desc' }, ...page(p),
+      include: { supplier: true, user: true, lines: true }, orderBy: { id: 'desc' }, ...(open ? {} : page(p)),
     });
-    return paged(rows.map((r) => ({
-      id: r.id, date: r.date, supplier: r.supplier.name, supplierInvoice: r.supplierInvoice, user: r.user.fullName,
+    const due = await this.due(rows.map((r) => r.supplierId));
+    const list = rows.map((r) => ({
+      id: r.id, settlement: r.settlement, remaining: due.get(r.id)!, paid: totalOf(r.lines).sub(due.get(r.id)!), date: r.date, supplier: r.supplier.name, supplierInvoice: r.supplierInvoice, user: r.user.fullName,
       transportTotal: r.transportTotal, pieces: r.lines.reduce((n, l) => n + l.quantity, 0),
-      total: sum(r.lines.map((l) => l.unitPrice.mul(l.quantity))),
-    })));
+      total: totalOf(r.lines),
+    }));
+    return open ? { rows: list, more: false } : paged(list);
   }
 
   /** Noms, pour la liste déroulante. */
@@ -63,24 +81,96 @@ export class PurchasesController {
   async bySupplier(@Query('q') q = '', @Query('page') p?: string) {
     const { skip, take } = page(p);
     return paged(await this.supplierRows(Prisma.sql`
-      WHERE s."name" ILIKE ${`%${like(String(q).trim())}%`}
-        OR EXISTS (SELECT 1 FROM "Purchase" x WHERE x."supplierId" = s."id" AND x."supplierInvoice" ILIKE ${`%${like(String(q).trim())}%`})`,
+      AND (s."name" ILIKE ${`%${like(String(q).trim())}%`}
+        OR EXISTS (SELECT 1 FROM "Purchase" y WHERE y."supplierId" = s."id" AND y."supplierInvoice" ILIKE ${`%${like(String(q).trim())}%`}))`,
     Prisma.sql`ORDER BY lower(s."name"), s."id" OFFSET ${skip} LIMIT ${take}`));
+  }
+
+  /** Dettes fournisseurs : jamais mêlées aux créances clients. */
+  @Get('debt')
+  async debt() {
+    return { total: sum((await this.supplierRows(Prisma.empty, Prisma.empty)).filter((r) => r.balance.gt(0)).map((r) => r.balance)) };
   }
 
   @Get('suppliers/:id')
   async supplier(@Param('id', ParseIntPipe) id: number) {
-    const [row] = await this.supplierRows(Prisma.sql`WHERE s."id" = ${id}`, Prisma.empty);
+    const [row] = await this.supplierRows(Prisma.sql`AND s."id" = ${id}`, Prisma.empty);
     if (!row) throw new NotFoundException('Aucune facture pour ce fournisseur.');
-    return row;
+    const payments = await this.db.supplierPayment.findMany({ where: { supplierId: id }, include: { user: true, purchase: true }, orderBy: { id: 'desc' } });
+    return {
+      ...row,
+      payments: payments.map((p) => ({
+        id: p.id, date: p.date, amount: p.amount, observation: p.observation, user: p.user.fullName, purchaseId: p.purchaseId,
+        invoiceNo: p.purchase?.supplierInvoice ?? null,
+      })),
+    };
   }
 
-  private supplierRows(where: Prisma.Sql, tail: Prisma.Sql) {
-    return this.db.$queryRaw<{ id: number; name: string; invoices: number; pieces: number; total: Prisma.Decimal; last: Date }[]>`
-      SELECT s."id", s."name", COUNT(DISTINCT p."id")::int AS "invoices", COALESCE(SUM(l."quantity"), 0)::int AS "pieces",
-        COALESCE(SUM(l."quantity" * l."unitPrice"), 0) AS "total", MAX(p."date") AS "last"
-      FROM "Supplier" s JOIN "Purchase" p ON p."supplierId" = s."id" LEFT JOIN "PurchaseLine" l ON l."purchaseId" = p."id"
-      ${where} GROUP BY s."id" ${tail}`;
+  /** Reste dû sur chaque facture de ces fournisseurs. */
+  private async due(supplierIds: number[], tx: Tx = this.db) {
+    const suppliers = await tx.supplier.findMany({
+      where: { id: { in: supplierIds } }, include: { purchases: { include: { lines: true } }, payments: true },
+    });
+    const out = new Map<number, Prisma.Decimal>();
+    for (const s of suppliers) {
+      const left = settle(
+        s.purchases.map((p) => ({ key: key(p.id), id: p.id, date: p.date, left: totalOf(p.lines).sub(p.paidAtPurchase) })),
+        s.payments.map((p) => ({ key: p.purchaseId === null ? null : key(p.purchaseId), amount: p.amount })));
+      for (const p of s.purchases) out.set(p.id, left.get(key(p.id))!);
+    }
+    return out;
+  }
+
+  /** Règlement versé à un fournisseur : sans effet sur la caisse ni sur les comptes clients. */
+  @Post('suppliers/:id/payments')
+  async pay(@Param('id', ParseIntPipe) id: number, @Body() dto: SupplierPaymentDto, @CurrentUser() me: User) {
+    try {
+      await this.db.$transaction(async (tx) => {
+        await lockCatalog(tx); // même verrou que les factures d'achat
+        if (await tx.supplierPayment.findUnique({ where: { requestId: dto.requestId } })) return;
+        const [row] = await this.supplierRows(Prisma.sql`AND s."id" = ${id}`, Prisma.empty, tx);
+        if (!row) throw new NotFoundException('Fournisseur introuvable.');
+        let left = row.balance;
+        if (dto.purchaseId !== undefined) {
+          if (!(await tx.purchase.findFirst({ where: { id: dto.purchaseId, supplierId: id } }))) throw new NotFoundException("Cette facture n'existe pas pour ce fournisseur.");
+          left = (await this.due([id], tx)).get(dto.purchaseId)!;
+        }
+        if (left.lt(dto.amount)) throw new ConflictException(`Le règlement dépasse le reste à payer (${Prisma.Decimal.max(0, left).toFixed(2)} DA).`);
+        const p = await tx.supplierPayment.create({ data: { ...dto, supplierId: id, userId: me.id } });
+        await audit(tx, me.id, 'CREATE', 'supplierPayment', p.id, { supplier: row.name, amount: dto.amount, purchaseId: dto.purchaseId, observation: dto.observation });
+      });
+    } catch (e) {
+      if (!isDuplicateRequest(e)) throw e;
+    }
+    this.events.changed('purchases');
+  }
+
+  @Delete('payments/:id')
+  @HttpCode(204)
+  async cancelPayment(@Param('id', ParseIntPipe) id: number, @CurrentUser() me: User) {
+    await this.db.$transaction(async (tx) => {
+      await lockCatalog(tx);
+      const p = await tx.supplierPayment.findUnique({ where: { id }, include: { supplier: true } });
+      if (!p) throw new NotFoundException('Règlement introuvable.');
+      await tx.supplierPayment.delete({ where: { id } });
+      await audit(tx, me.id, 'CANCEL', 'supplierPayment', id, { supplier: p.supplier.name, amount: p.amount, date: p.date, purchaseId: p.purchaseId, observation: p.observation });
+    });
+    this.events.changed('purchases');
+  }
+
+  private supplierRows(where: Prisma.Sql, tail: Prisma.Sql, tx: Tx = this.db) {
+    return tx.$queryRaw<{
+      id: number; name: string; invoices: number; pieces: number; total: Prisma.Decimal; last: Date | null; paid: Prisma.Decimal; balance: Prisma.Decimal;
+    }[]>`
+      SELECT s."id", s."name", COALESCE(x."invoices", 0) AS "invoices", COALESCE(x."pieces", 0) AS "pieces", COALESCE(x."total", 0) AS "total", x."last",
+        COALESCE(x."paid", 0) + COALESCE(k."amount", 0) AS "paid", COALESCE(x."total", 0) - COALESCE(x."paid", 0) - COALESCE(k."amount", 0) AS "balance"
+      FROM "Supplier" s
+      LEFT JOIN (SELECT p."supplierId", COUNT(*)::int "invoices", COALESCE(SUM(l."pieces"), 0)::int "pieces", COALESCE(SUM(l."total"), 0) "total",
+          MAX(p."date") "last", SUM(p."paidAtPurchase") "paid"
+        FROM "Purchase" p LEFT JOIN (SELECT "purchaseId", SUM("quantity") "pieces", SUM("quantity" * "unitPrice") "total" FROM "PurchaseLine" GROUP BY 1) l
+          ON l."purchaseId" = p."id" GROUP BY 1) x ON x."supplierId" = s."id"
+      LEFT JOIN (SELECT "supplierId", SUM("amount") "amount" FROM "SupplierPayment" GROUP BY 1) k ON k."supplierId" = s."id"
+      WHERE (x."invoices" > 0 OR k."amount" > 0) ${where} ${tail}`;
   }
 
   @Get(':id')
@@ -93,7 +183,9 @@ export class PurchasesController {
       },
     });
     if (!r) throw new NotFoundException('Achat introuvable.');
+    const remaining = (await this.due([r.supplierId])).get(id)!;
     return {
+      settlement: r.settlement, settlementNote: r.settlementNote, paidAtPurchase: r.paidAtPurchase, paid: totalOf(r.lines).sub(remaining), remaining,
       id: r.id, date: r.date, supplier: r.supplier.name, supplierId: r.supplierId, supplierInvoice: r.supplierInvoice, user: r.user.fullName,
       transportTotal: r.transportTotal, transportUnallocated: r.transportUnallocated,
       lines: r.lines.map((l) => ({
@@ -108,13 +200,14 @@ export class PurchasesController {
   @Post()
   async create(@Body() dto: CreatePurchaseDto, @CurrentUser() me: User) {
     const { unit, unallocated } = allocateTransport(dto.transportTotal, dto.lines);
+    const settlement = { settlement: dto.settlement, paidAtPurchase: paidFor(dto), settlementNote: dto.settlementNote ?? '' };
     try {
       const result = await this.db.$transaction(async (tx) => {
         await lockCatalog(tx);
         const supplier = await supplierFor(tx, dto.supplier);
         const purchase = await tx.purchase.create({
           data: {
-            requestId: dto.requestId, supplierId: supplier.id, supplierInvoice: dto.supplierInvoice || null,
+            ...settlement, requestId: dto.requestId, supplierId: supplier.id, supplierInvoice: dto.supplierInvoice || null,
             transportTotal: dto.transportTotal, transportUnallocated: unallocated, userId: me.id,
           },
         });
@@ -135,6 +228,10 @@ export class PurchasesController {
             },
           });
           await recordPrice(tx, p, me.id);
+          // Pièce vendue avant son premier achat : son coût, inconnu alors, devient celui de cet arrivage
+          if (p.quantity < line.quantity) {
+            await tx.saleLine.updateMany({ where: { productId: id, unitCost: 0, costPurchaseId: null }, data: { unitCost: price, costPurchaseId: purchase.id } });
+          }
           await tx.stockMovement.create({
             data: {
               productId: id, type: 'PURCHASE', quantity: line.quantity, quantityAfter: p.quantity,
@@ -142,7 +239,7 @@ export class PurchasesController {
             },
           });
         }
-        await audit(tx, me.id, 'CREATE', 'purchase', purchase.id, { supplier: supplier.name, lines: items.length });
+        await audit(tx, me.id, 'CREATE', 'purchase', purchase.id, { supplier: supplier.name, lines: items.length, ...settlement });
         return purchase;
       }, { timeout: 60_000, maxWait: 15_000 });
       this.events.changed('purchases');
@@ -157,6 +254,7 @@ export class PurchasesController {
   @Put(':id')
   async update(@Param('id', ParseIntPipe) id: number, @Body() dto: UpdatePurchaseDto, @CurrentUser() me: User) {
     const { unit, unallocated } = allocateTransport(dto.transportTotal, dto.lines);
+    const paidAtPurchase = paidFor(dto);
     await this.db.$transaction(async (tx) => {
       const old = await this.lock(tx, id);
       const rest = new Map(old.lines.map((l) => [l.id, l]));
@@ -173,12 +271,20 @@ export class PurchasesController {
         items.push({ id: known.productId, line });
       }
       const supplier = await supplierFor(tx, dto.supplier);
+      const linked = sum((await tx.supplierPayment.findMany({ where: { purchaseId: id } })).map((p) => p.amount));
+      if (linked.gt(0) && supplier.id !== old.supplierId) {
+        throw new ConflictException("Des règlements sont rattachés à cette facture : son fournisseur ne peut plus être changé. Annulez d'abord ces règlements.");
+      }
+      if (linked.gt(0) && paidAtPurchase.add(linked).gt(totalOf(dto.lines))) {
+        throw new ConflictException(`Des règlements (${linked.toFixed(2)} DA) sont déjà rattachés à cette facture : le montant payé dépasserait son total. Corrigez le mode de règlement ou annulez ces règlements.`);
+      }
       await this.rewrite(tx, old, items, unit, `Achat ${id} modifié`, me.id);
       await tx.purchase.update({
         where: { id },
         data: {
           supplierId: supplier.id, supplierInvoice: dto.supplierInvoice || null,
           transportTotal: dto.transportTotal, transportUnallocated: unallocated,
+          settlement: dto.settlement, paidAtPurchase, settlementNote: dto.settlementNote ?? '',
         },
       });
       await audit(tx, me.id, 'UPDATE', 'purchase', id, {
@@ -194,6 +300,7 @@ export class PurchasesController {
   async remove(@Param('id', ParseIntPipe) id: number, @CurrentUser() me: User) {
     await this.db.$transaction(async (tx) => {
       const old = await this.lock(tx, id);
+      if (await tx.supplierPayment.count({ where: { purchaseId: id } })) throw new ConflictException("Des règlements sont rattachés à cette facture. Annulez-les d'abord dans la fiche du fournisseur.");
       await this.rewrite(tx, old, [], D(0), `Achat ${id} supprimé`, me.id);
       await tx.purchase.delete({ where: { id } });
       await audit(tx, me.id, 'DELETE', 'purchase', id, this.summary(old));
@@ -203,6 +310,7 @@ export class PurchasesController {
 
   private summary = (p: FullPurchase) => ({
     supplier: p.supplier.name, supplierInvoice: p.supplierInvoice, transportTotal: p.transportTotal,
+    settlement: p.settlement, paid: p.paidAtPurchase, settlementNote: p.settlementNote,
     lines: p.lines.map((l) => ({ productId: l.productId, quantity: l.quantity, unitPrice: l.unitPrice, finalUnitPrice: l.finalUnitPrice, salePrice: l.salePrice })),
   });
 
@@ -287,14 +395,8 @@ export class PurchasesController {
       const before = old.lines.filter((l) => l.productId === id);
       const delta = mine.reduce((n, i) => n + i.line.quantity, 0) - before.reduce((n, l) => n + l.quantity, 0);
       if (delta) {
-        const { count } = await tx.product.updateMany({
-          where: { id, quantity: { gte: -delta } }, data: { quantity: { increment: delta }, ...(delta > 0 && { archived: false }) },
-        });
-        const p = await tx.product.findUniqueOrThrow({ where: { id } });
-        if (!count) {
-          throw new ConflictException(
-            `« ${p.designation} » : impossible de retirer ${-delta} pièce(s), il en reste ${p.quantity} en stock. Les autres ont déjà été vendues ou sorties.`);
-        }
+        // Peut rendre le stock négatif si ces pièces ont déjà été vendues
+        const p = await tx.product.update({ where: { id }, data: { quantity: { increment: delta }, ...(delta > 0 && { archived: false }) } });
         await tx.stockMovement.create({
           data: { productId: id, type: 'CORRECTION', quantity: delta, quantityAfter: p.quantity, sourceId: old.id, reason, userId },
         });

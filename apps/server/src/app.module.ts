@@ -11,7 +11,7 @@ import { AuthController } from './auth.controller';
 import { AuthGuard } from './auth.guard';
 import { AuthService } from './auth.service';
 import { EventsGateway } from './events.gateway';
-import { StockPin } from './pin';
+import { PinController, StockPin } from './pin';
 import { PrismaService } from './prisma.service';
 import { UsersController } from './users.controller';
 
@@ -19,7 +19,7 @@ import { UsersController } from './users.controller';
   controllers: [
     AuthController, UsersController, ProductsController, PurchasesController, ClientsController, SalesController,
     JournalController, ProfitsController, DashboardController, SettingsController,
-    OrderDraftsController, SpecialOrdersController,
+    PinController, OrderDraftsController, SpecialOrdersController,
   ],
   providers: [PrismaService, AuthService, StockPin, EventsGateway, { provide: APP_GUARD, useClass: AuthGuard }],
 })

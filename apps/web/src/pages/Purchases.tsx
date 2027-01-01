@@ -4,41 +4,51 @@ import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { api } from '../api';
 import { cents, date, dateTime, money, normRef, num, parseAmount, useData, useList, uuid, type Money, type Product, type Reference } from '../lib';
 import { PrintDialog } from '../print';
-import { Combobox, ErrorText, Field, Figures, Heading, Pager, Search, Table, Title } from '../ui';
+import { Combobox, Dialog, ErrorText, Field, Figures, Heading, Pager, Search, Table, Title, useSubmit } from '../ui';
 import { fromLines, toLines, VehicleInput, VehicleList, VehicleOptions } from '../vehicles';
 import { ProductPicker } from './Stock';
 
-type Supplier = { id: number; name: string; invoices: number; pieces: number; total: Money; last: string };
+type Supplier = { id: number; name: string; invoices: number; pieces: number; total: Money; last: string | null; paid: Money; balance: Money };
 /** Un fournisseur par ligne ; ses factures sont dans sa fiche. */
 export function Purchases() {
   const list = useList<Supplier>('/purchases/by-supplier');
+  const debt = useData<{ total: Money }>('/purchases/debt');
   return (
     <section>
       <Title actions={<Link className="btn-primary" to="/achats/nouveau"><Plus size={18} /> Nouvel achat</Link>}>Achats et arrivages</Title>
+      {debt.data && <Figures items={[{ label: 'Dettes fournisseurs', value: money(debt.data.total), strong: true }]} />}
       <Search value={list.q} onChange={list.setQ} placeholder="Fournisseur ou numéro de facture" />
       <ErrorText>{list.error}</ErrorText>
       <Table rows={list.rows} empty="Aucun fournisseur trouvé." columns={[
         { head: 'Fournisseur', cell: (r) => <Link className="link font-medium" to={`/achats/fournisseur/${r.id}`}>{r.name}</Link> },
         { head: 'Factures', num: true, cell: (r) => r.invoices }, { head: 'Pièces', num: true, cell: (r) => r.pieces },
-        { head: 'Total des achats', num: true, cell: (r) => money(r.total) }, { head: 'Dernier achat', cell: (r) => date(r.last) },
+        { head: 'Total des achats', num: true, cell: (r) => money(r.total) }, { head: 'Payé', num: true, cell: (r) => money(r.paid) },
+        { head: 'Reste à payer', num: true, cell: (r) => <strong>{money(r.balance)}</strong> }, { head: 'Dernier achat', cell: (r) => date(r.last) },
       ]} />
       <Pager {...list} />
     </section>
   );
 }
 
-type Row = { id: number; date: string; supplierInvoice: string | null; user: string; transportTotal: Money; pieces: number; total: Money };
+type Row = { id: number; date: string; supplierInvoice: string | null; user: string; transportTotal: Money; pieces: number; total: Money; settlement: string; paid: Money; remaining: Money };
+type SupplierPayment = { id: number; date: string; amount: Money; observation: string; user: string; purchaseId: number | null; invoiceNo: string | null };
 export function SupplierDetail() {
   const { id } = useParams();
-  const supplier = useData<Supplier>(`/purchases/suppliers/${id}`);
+  const supplier = useData<Supplier & { payments: SupplierPayment[] }>(`/purchases/suppliers/${id}`);
+  const [paying, setPaying] = useState(false);
+  const [failure, setFailure] = useState('');
   const list = useList<Row>(`/purchases?supplier=${id}`);
   const s = supplier.data;
   if (!s) return <><ErrorText>{supplier.error}</ErrorText>{supplier.error ? <Link className="link" to="/achats">Retour aux achats</Link> : 'Chargement…'}</>;
   return (
     <section>
-      <Title actions={<Link className="btn-secondary" to="/achats">Tous les fournisseurs</Link>}>{s.name}</Title>
+      <Title actions={<>
+        <Link className="btn-secondary" to="/achats">Tous les fournisseurs</Link>
+        {num(s.balance) > 0 && <button className="btn-primary" onClick={() => setPaying(true)}>Ajouter un règlement</button>}
+      </>}>{s.name}</Title>
       <Figures items={[
-        { label: 'Total des achats', value: money(s.total), strong: true }, { label: 'Factures', value: s.invoices }, { label: 'Pièces achetées', value: s.pieces },
+        { label: num(s.balance) < 0 ? 'Avoir chez ce fournisseur' : 'Dette envers ce fournisseur', value: money(Math.abs(num(s.balance))), strong: true },
+        { label: 'Total des achats', value: money(s.total) }, { label: 'Total payé', value: money(s.paid) }, { label: 'Factures', value: s.invoices }, { label: 'Pièces achetées', value: s.pieces },
         { label: 'Dernier achat', value: date(s.last) },
       ]} />
       <Search value={list.q} onChange={list.setQ} placeholder="Numéro de facture" />
@@ -47,11 +57,53 @@ export function SupplierDetail() {
         { head: 'Date', cell: (r) => <Link className="link" to={`/achats/${r.id}`}>{dateTime(r.date)}</Link> },
         { head: 'Facture fournisseur', cell: (r) => r.supplierInvoice }, { head: 'Par', cell: (r) => r.user },
         { head: 'Pièces', num: true, cell: (r) => r.pieces }, { head: 'Transport', num: true, cell: (r) => money(r.transportTotal) },
-        { head: 'Total achat', num: true, cell: (r) => money(r.total) },
+        { head: 'Total achat', num: true, cell: (r) => money(r.total) }, { head: 'Règlement', cell: (r) => r.settlement },
+        { head: 'Payé', num: true, cell: (r) => money(r.paid) }, { head: 'Reste à payer', num: true, cell: (r) => <strong>{money(r.remaining)}</strong> },
         { head: 'Actions', cell: (r) => <Actions id={r.id} className="link inline-flex items-center gap-1" onDeleted={() => { void list.reload(); void supplier.reload(); }} /> },
       ]} />
       <Pager {...list} />
+      <Heading>Règlements versés après l'achat</Heading>
+      <ErrorText>{failure}</ErrorText>
+      <Table rows={s.payments} empty="Aucun règlement." columns={[
+        { head: 'Date', cell: (p) => date(p.date) }, { head: 'Montant', num: true, cell: (p) => <strong>{money(p.amount)}</strong> },
+        { head: 'Facture', cell: (p) => (p.purchaseId ? <Link className="link" to={`/achats/${p.purchaseId}`}>{p.invoiceNo ?? `Achat ${p.purchaseId}`}</Link> : 'Général') },
+        { head: 'Observation', cell: (p) => p.observation }, { head: 'Par', cell: (p) => p.user },
+        { head: 'Action', cell: (p) => <button className="link inline-flex items-center gap-1" onClick={async () => {
+          if (!confirm(`Annuler le règlement de ${money(p.amount)} du ${date(p.date)} ? La dette envers ce fournisseur augmentera d'autant.`)) return;
+          try { await api('DELETE', `/purchases/payments/${p.id}`); setFailure(''); } catch (e) { setFailure((e as Error).message); }
+          void supplier.reload(); void list.reload();
+        }}><Trash2 size={16} /> Annuler</button> },
+      ]} />
+      {paying && <SupplierPay supplier={s} onClose={() => setPaying(false)} onSaved={() => { setPaying(false); void supplier.reload(); void list.reload(); }} />}
     </section>
+  );
+}
+
+function SupplierPay({ supplier: s, onClose, onSaved }: { supplier: Supplier; onClose: () => void; onSaved: () => void }) {
+  const purchases = useData<{ rows: Row[] }>(`/purchases?supplier=${s.id}&unpaid=1`);
+  const requestId = useRef(uuid());
+  const { busy, error, onSubmit } = useSubmit(async (d) => {
+    await api('POST', `/purchases/suppliers/${s.id}/payments`, {
+      requestId: requestId.current, amount: parseAmount(String(d.get('amount'))), observation: d.get('observation'), ...(d.get('purchase') && { purchaseId: Number(d.get('purchase')) }),
+    });
+    onSaved();
+  });
+  return (
+    <Dialog title={`Règlement à ${s.name}`} onClose={onClose}>
+      <form onSubmit={onSubmit} className="space-y-4">
+        <p>Dette envers ce fournisseur : <strong>{money(s.balance)}</strong></p>
+        <label className="block"><span className="mb-1 block text-sm font-medium">Facture concernée</span>
+          <select className="input" name="purchase">
+            <option value="">Aucune en particulier (règlement général)</option>
+            {purchases.data?.rows.map((r) => <option key={r.id} value={r.id}>{r.supplierInvoice || `Achat ${r.id}`} du {date(r.date)}, reste {money(r.remaining)}</option>)}
+          </select></label>
+        <Field label="Montant versé (DA)" name="amount" inputMode="decimal" required />
+        <Field label="Observation" name="observation" maxLength={500} />
+        <p className="text-sm text-slate-600">Ce règlement ne touche pas la caisse du Journal. S'il est pris dans la caisse, ajoutez aussi une sortie de caisse.</p>
+        <ErrorText>{error || purchases.error}</ErrorText>
+        <button className="btn-primary" disabled={busy}>Enregistrer le règlement</button>
+      </form>
+    </Dialog>
   );
 }
 
@@ -68,7 +120,7 @@ function Actions({ id, className, onDeleted }: { id: number; className: string; 
       <span className="flex flex-wrap gap-x-4 gap-y-1">
         <Link className={className} to={`/achats/${id}/modifier`}><Pencil size={16} /> Modifier</Link>
         <button className={className} onClick={() => void run(async () => {
-          if (!confirm('Supprimer cette facture d’achat ? Ses pièces seront retirées du stock et les prix de revient recalculés.')) return;
+          if (!confirm('Supprimer cette facture d’achat ? Ses pièces seront retirées du stock, qui peut devenir négatif, et les prix de revient recalculés.')) return;
           await api('DELETE', `/purchases/${id}`);
           onDeleted();
         })}><Trash2 size={16} /> Supprimer</button>
@@ -82,6 +134,7 @@ function Actions({ id, className, onDeleted }: { id: number; className: string; 
 
 type Detail = {
   id: number; date: string; supplier: string; supplierId: number; supplierInvoice: string | null; user: string; transportTotal: Money; transportUnallocated: Money;
+  settlement: string; settlementNote: string; paidAtPurchase: Money; paid: Money; remaining: Money;
   lines: {
     id: number; productId: number; designation: string; brand: string; compatibleVehicles: string; location: string; references: Reference[];
     quantity: number; unitPrice: Money; unitTransport: Money; finalUnitPrice: Money; salePrice: Money;
@@ -103,7 +156,9 @@ export function PurchaseDetail() {
         { label: 'Total des pièces', value: money(d.lines.reduce((n, l) => n + num(l.unitPrice) * l.quantity, 0)), strong: true },
         { label: 'Transport', value: money(d.transportTotal) },
         ...(num(d.transportUnallocated) ? [{ label: 'Transport non attribué', value: money(d.transportUnallocated) }] : []),
+        { label: 'Mode de règlement', value: d.settlement }, { label: 'Payé', value: money(d.paid) }, { label: 'Reste à payer', value: money(d.remaining), strong: true },
       ]} />
+      {d.settlementNote && <p className="mb-4">Observation du règlement : {d.settlementNote}</p>}
       <Table rows={d.lines} empty="" columns={[
         { head: 'Désignation', cell: (l) => l.designation }, { head: 'Références', cell: (l) => l.references.map((r) => r.value).join(', ') }, { head: 'Marque', cell: (l) => l.brand },
         { head: 'Quantité', num: true, cell: (l) => l.quantity },
@@ -153,6 +208,7 @@ function PurchaseForm({ purchase: old }: { purchase?: Detail }) {
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const [settling, setSettling] = useState(false);
   const requestId = useRef(uuid());
   const file = useRef<HTMLInputElement>(null);
   const set = (key: string, v: Partial<Line>) => { setError(''); setLines((ls) => ls.map((l) => (l.key === key ? { ...l, ...v } : l))); };
@@ -206,13 +262,16 @@ function PurchaseForm({ purchase: old }: { purchase?: Detail }) {
     return '';
   };
 
-  const save = async () => {
+  const validate = () => {
     const problem = check();
-    if (problem) return setError(problem);
+    setError(problem);
+    if (!problem) setSettling(true);
+  };
+  const save = async (settlement: Settlement) => {
     setError(''); setBusy(true);
     try {
       const r = await api<{ id: number }>(old ? 'PUT' : 'POST', `/purchases${old ? `/${old.id}` : ''}`, {
-        ...(!old && { requestId: requestId.current }), supplier, supplierInvoice, transportTotal: total,
+        ...(!old && { requestId: requestId.current }), supplier, supplierInvoice, transportTotal: total, ...settlement,
         lines: lines.map((l) => ({
           id: l.id, productId: l.productId, designation: l.designation, compatibleVehicles: fromLines(l.compatibleVehicles), brand: l.brand, location: l.location,
           references: l.references.filter((x) => x.value.trim()), quantity: Number(l.quantity), unitPrice: parseAmount(l.unitPrice), salePrice: parseAmount(l.salePrice),
@@ -258,7 +317,7 @@ function PurchaseForm({ purchase: old }: { purchase?: Detail }) {
       ) : <p className="py-2 text-slate-600">Ajoutez une nouvelle pièce, une pièce déjà en stock, ou importez une facture.</p>}
       <div className="mb-8 mt-4 flex flex-wrap items-start gap-3">
         <button className="btn-secondary" onClick={() => setLines([...lines, empty()])}><Plus size={18} /> Ajouter une nouvelle pièce</button>
-        <div className="min-w-72 flex-1"><ProductPicker allowEmpty placeholder="Ajouter une pièce déjà en stock" onPick={(p) => setLines([...lines, attach({ ...empty(), references: [] }, p)])} /></div>
+        <div className="min-w-72 flex-1"><ProductPicker placeholder="Ajouter une pièce déjà en stock" onPick={(p) => setLines([...lines, attach({ ...empty(), references: [] }, p)])} /></div>
       </div>
 
       <fieldset className="mb-6">
@@ -285,10 +344,44 @@ function PurchaseForm({ purchase: old }: { purchase?: Detail }) {
             {old ? <p className="text-sm text-amber-900">Le stock et les prix de revient seront recalculés à l'enregistrement.</p>
               : lines.length > 0 && <p className="text-sm text-amber-900">{lines.length} pièce(s) en attente, pas encore dans le stock.</p>}
           </div>
-          <button className="btn-primary" disabled={busy || !lines.length} onClick={() => void save()}>{old ? 'Enregistrer les modifications' : 'Valider et ajouter au stock'}</button>
+          <button className="btn-primary" disabled={busy || !lines.length} onClick={validate}>{old ? 'Enregistrer les modifications' : 'Valider et ajouter au stock'}</button>
         </div>
       </div>
+      {settling && <SettlementDialog total={cents(pieces)} old={old} busy={busy} error={error} onSave={save} onClose={() => { setSettling(false); setError(''); }} />}
     </section>
+  );
+}
+
+type Settlement = { settlement: string; paid?: number; settlementNote: string };
+const CHOICES = [['Comptant', 'La facture est entièrement réglée'], ['Versement', 'Une partie est payée maintenant'], ['Crédit', 'Rien n’est payé maintenant']] as const;
+function SettlementDialog({ total, old, busy, error, onSave, onClose }: {
+  total: number; old?: Detail; busy: boolean; error: string; onSave: (s: Settlement) => Promise<void>; onClose: () => void;
+}) {
+  const [mode, setMode] = useState(old?.settlement ?? '');
+  const [paid, setPaid] = useState(old?.settlement === 'Versement' ? String(num(old.paidAtPurchase)) : '');
+  const [note, setNote] = useState(old?.settlementNote ?? '');
+  const amount = mode === 'Comptant' ? total : mode === 'Versement' ? parseAmount(paid) : 0;
+  return (
+    <Dialog title="Choisir le mode de règlement" onClose={onClose}>
+      <form className="space-y-4" onSubmit={(e) => { e.preventDefault(); void onSave({ settlement: mode, settlementNote: note, ...(mode === 'Versement' && { paid: amount }) }); }}>
+        <p>Montant dû au fournisseur, hors transport : <strong>{money(total)}</strong></p>
+        <fieldset className="space-y-2">
+          <legend className="sr-only">Mode de règlement</legend>
+          {CHOICES.map(([k, hint]) => (
+            <label key={k} className={`flex cursor-pointer items-center gap-3 rounded-md border px-4 py-3 ${mode === k ? 'border-brand bg-blue-50' : 'border-slate-300'}`}>
+              <input type="radio" name="settlement" required checked={mode === k} onChange={() => setMode(k)} /><span><strong className="block">{k}</strong>{hint}</span></label>
+          ))}
+        </fieldset>
+        {mode === 'Versement' && <Field label="Montant versé (DA)" inputMode="decimal" value={paid} onChange={(e) => setPaid(e.target.value)} required autoFocus />}
+        {mode && <p>Payé : <strong>{money(amount || 0)}</strong>. Reste à payer : <strong>{money(cents(total - (amount || 0)))}</strong></p>}
+        <Field label="Observation" maxLength={500} value={note} onChange={(e) => setNote(e.target.value)} />
+        <ErrorText>{error}</ErrorText>
+        <div className="flex justify-end gap-2">
+          <button type="button" className="btn-secondary" onClick={onClose}>Annuler</button>
+          <button className="btn-primary" disabled={busy}>Confirmer</button>
+        </div>
+      </form>
+    </Dialog>
   );
 }
 

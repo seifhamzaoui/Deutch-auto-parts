@@ -30,9 +30,9 @@ const dayAt = (n) => new Intl.DateTimeFormat('sv-SE', { timeZone: 'Africa/Algier
 const today = dayAt(0);
 const line = (o) => ({ designation: 'X', brand: '', compatibleVehicles: '', references: [], location: '', quantity: 1, unitPrice: 0, salePrice: 0, ...o });
 const buy = (supplier, lines, transportTotal = 0, supplierInvoice = '') =>
-  ok('POST', '/purchases', { requestId: randomUUID(), supplier, supplierInvoice, transportTotal, lines: lines.map(line) });
+  ok('POST', '/purchases', { requestId: randomUUID(), supplier, supplierInvoice, settlement: 'Comptant', transportTotal, lines: lines.map(line) });
 const editBuy = (p, change = {}, each = (l) => l) => ({
-  supplier: p.supplier, supplierInvoice: p.supplierInvoice ?? '', transportTotal: +p.transportTotal,
+  supplier: p.supplier, supplierInvoice: p.supplierInvoice ?? '', settlement: p.settlement, settlementNote: p.settlementNote, transportTotal: +p.transportTotal,
   lines: p.lines.map(({ unitTransport, finalUnitPrice, ...l }) => each({ ...l, unitPrice: +l.unitPrice, salePrice: +l.salePrice })), ...change,
 });
 const product = (id) => db.product.findUnique({ where: { id } });
@@ -45,6 +45,10 @@ const editSale = (s, o = {}) => ({
 const account = async (id) => ok('GET', `/clients/${id}`);
 const balance = async (id) => +(await account(id)).totals.balance;
 const journal = () => ok('GET', `/journal/day/${today}`);
+const profitOf = async (id) => {
+  const x = await db.sale.findUnique({ where: { id }, include: { lines: true } });
+  return +(x.total - x.labor - x.lines.reduce((n, l) => n + l.unitCost * l.quantity, 0)).toFixed(2);
+};
 const pay = (id, amount) => ok('POST', `/clients/${id}/payments`, { requestId: randomUUID(), amount, observation: '' });
 const consistent = async () => {
   for (const p of await db.product.findMany({ include: { movements: true } })) {
@@ -56,6 +60,9 @@ test('préparation', async () => {
   owner = (await ok('POST', '/setup', { username: 'patron', fullName: 'Patron', password: P }, null)).token;
   await ok('POST', '/users', { username: 'vendeur', fullName: 'Vendeur', password: P, permissions: ['SALES', 'STOCK_VIEW', 'STOCK_EDIT'] });
   seller = (await ok('POST', '/login', { username: 'vendeur', password: P }, null)).token;
+  await refused(409, 'POST', '/products/unlock', { pin: '4321' }, seller); // pas encore de code
+  await ok('POST', '/settings/stock-pin', { pin: '4321', password: P });
+  await ok('POST', '/pin/unlock', { pin: '4321' });
 });
 
 test('1. fournisseur unique malgré majuscules, accents et espaces ; factures regroupées', async () => {
@@ -78,7 +85,7 @@ test('3. achat modifié : fiche, stock, transport, prix de revient et bénéfice
   const id = p.lines[0].productId;
   const c = await client('Profit');
   const s = await sell({ clientId: c, paid: 4000, lines: [{ productId: id, quantity: 2, unitPrice: 2000 }] });
-  const profit = async () => +(await journal()).sales.find((x) => x.id === s.id).profit;
+  const profit = () => profitOf(s.id);
   assert.equal(await profit(), 4000 - 2 * 1100);
   const r = await ok('PUT', `/purchases/${p.id}`, editBuy(p, { supplier: 'f' }, (l) => (l.productId !== id ? l
     : { ...l, designation: 'Pompe corrigée', references: [{ type: 'OEM', value: 'P-2' }], quantity: 5, unitPrice: 1200, salePrice: 2500 })));
@@ -90,10 +97,10 @@ test('3. achat modifié : fiche, stock, transport, prix de revient et bénéfice
   assert.equal((await ok('GET', '/products?q=P-2')).rows.length, 1);
   assert.equal((await ok('GET', '/products?q=P-1')).rows.length, 0);
   assert.equal(await profit(), 1333.34); // 4000 - 2 × 1333,33
-  // Deux pièces vendues : on ne peut pas descendre sous 2, et rien n'est enregistré en cas de refus
-  const msg = await refused(409, 'PUT', `/purchases/${p.id}`, editBuy(r, {}, (l) => (l.productId === id ? { ...l, quantity: 1, designation: 'Non' } : l)));
-  assert.match(msg, /impossible de retirer 4/);
-  assert.equal((await product(id)).designation, 'Pompe corrigée');
+  // Deux pièces vendues, une seule reçue finalement : le stock devient négatif
+  const less = await ok('PUT', `/purchases/${p.id}`, editBuy(r, {}, (l) => (l.productId === id ? { ...l, quantity: 1 } : l)));
+  assert.equal((await product(id)).quantity, -1);
+  assert.equal(less.lines.length, 2);
   await refused(409, 'PUT', `/purchases/${p.id}`, editBuy(p)); // écran ouvert avant la modification
   await consistent();
 });
@@ -112,7 +119,7 @@ test('3. achat modifié : ligne ajoutée, ligne retirée, prix d’un achat plus
   await consistent();
 });
 
-test('3. achat supprimé : stock retiré, fiche inutilisée masquée, refus si déjà vendu', async () => {
+test('3. achat supprimé : stock retiré, fiche inutilisée masquée, stock négatif si déjà vendu', async () => {
   const a = await buy('F', [{ designation: 'Fantôme', quantity: 4, unitPrice: 300 }]);
   await refused(403, 'DELETE', `/purchases/${a.id}`, undefined, seller);
   await ok('DELETE', `/purchases/${a.id}`);
@@ -120,8 +127,8 @@ test('3. achat supprimé : stock retiré, fiche inutilisée masquée, refus si d
   await refused(404, 'GET', `/purchases/${a.id}`);
   const b = await buy('F', [{ designation: 'Vendue', quantity: 2, unitPrice: 300 }]);
   await sell({ clientId: await client('V'), lines: [{ productId: b.lines[0].productId, quantity: 1, unitPrice: 500 }] });
-  await refused(409, 'DELETE', `/purchases/${b.id}`);
-  assert.equal((await product(b.lines[0].productId)).quantity, 1);
+  await ok('DELETE', `/purchases/${b.id}`);
+  assert.equal((await product(b.lines[0].productId)).quantity, -1);
   await consistent();
 });
 
@@ -132,7 +139,6 @@ test('4. main-d’œuvre : 20 000 + 3 000 = 23 000, Journal des pièces à 20 00
   const lines = [{ productId, quantity: 1, unitPrice: 20000 }];
   const c = await client('Atelier');
   const post = (o) => ({ requestId: randomUUID(), type: 'WORKSHOP', observation: '', discount: 0, clientId: c, vin: 'VIN1234', labor: 3000, paid: 21000, lines, ...o });
-  await refused(400, 'POST', '/sales', post({ vin: '' }));
   await refused(400, 'POST', '/sales', post({ type: 'STANDARD' }));
   await refused(400, 'POST', '/sales', post({ paid: 23001 }));
   await refused(400, 'POST', '/sales', post({ discount: 20001 }));
@@ -141,10 +147,10 @@ test('4. main-d’œuvre : 20 000 + 3 000 = 23 000, Journal des pièces à 20 00
   assert.equal(await balance(c), 2000);
   const j = await journal();
   const row = j.sales.find((x) => x.id === s.id);
-  assert.deepEqual([+row.total, +row.paid, +row.remaining, +row.profit], [20000, 20000, 0, 5000]);
+  assert.deepEqual([+row.total, +row.paid, +row.remaining, await profitOf(s.id)], [20000, 20000, 0, 5000]);
   const diff = (k) => +j.totals[k] - +before.totals[k];
-  assert.deepEqual(['sales', 'collected', 'profit', 'labor', 'laborCollected'].map(diff), [20000, 20000, 5000, 3000, 1000]);
-  assert.equal(+j.theoreticalCash - +before.theoreticalCash, 21000); // tout l'argent reçu est dans la caisse
+  assert.deepEqual(['sales', 'collected', 'labor'].map(diff), [20000, 20000, 3000]);
+  assert.equal(+j.theoreticalCash - +before.theoreticalCash, 20000); // la main-d'œuvre n'entre pas dans la caisse
   // Un retour complet rend les pièces, pas la main-d'œuvre
   const r = await ok('POST', `/sales/${s.id}/returns`, { lines: [{ saleLineId: s.lines[0].id, quantity: 1 }], refunded: 18000, reason: 'x' });
   assert.equal(+r.returns[0].amount, 20000);
@@ -155,10 +161,8 @@ test('5. code PIN du stock : défini par le propriétaire, vérifié par le serv
   const b = await buy('F', [{ designation: 'Alternateur', quantity: 5, unitPrice: 700, salePrice: 900 }]);
   const id = b.lines[0].productId;
   const body = (o) => ({ designation: 'Alternateur', brand: 'Bosch', compatibleVehicles: 'Golf 7', references: [], location: 'A1', salePrice: 950, quantity: 5, expected: 5, reason: '', pin: '4321', ...o });
-  await refused(409, 'POST', '/products/unlock', { pin: '4321' }, seller);
   await refused(403, 'POST', '/settings/stock-pin', { pin: '4321', password: P }, seller);
   await refused(400, 'POST', '/settings/stock-pin', { pin: '4321', password: 'faux' });
-  await ok('POST', '/settings/stock-pin', { pin: '4321', password: P });
   assert.equal(await refused(400, 'POST', '/products/unlock', { pin: '0000' }, seller), 'Code PIN incorrect.');
   await ok('POST', '/products/unlock', { pin: '4321' }, seller);
   await refused(400, 'PATCH', `/products/${id}`, body({ pin: '1111' }), seller);
@@ -237,7 +241,9 @@ test('10. un VIN, une ligne par facture', async () => {
   const c = await client('VIN');
   const lines = b.lines.map((l) => ({ productId: l.productId, quantity: 1, unitPrice: 200 }));
   for (let i = 0; i < 2; i++) await sell({ type: 'WORKSHOP', vin: 'WVWZZZ999', clientId: c, observation: 'Révision', lines });
-  const rows = await ok('GET', '/sales/vehicle?vin=wvwzzz999');
+  const found = await ok('GET', '/sales/vehicles?vin=wvwzzz');
+  assert.deepEqual(found.map((v) => [v.vin, v.invoices]), [['WVWZZZ999', 2]]);
+  const rows = await ok('GET', '/sales/vehicle/wvwzzz999');
   assert.deepEqual(rows.map((r) => [r.lines.length, +r.total, r.observation]), [[3, 600, 'Révision'], [3, 600, 'Révision']]);
 });
 
@@ -248,7 +254,6 @@ test('11. vente modifiée : pièces, prix, client et date ; stock, bénéfice et
   const s = await sell({ clientId: c1, paid: 100, lines: [{ productId: p1, quantity: 3, unitPrice: 300 }] });
   const put = (o) => ['PUT', `/sales/${s.id}`, editSale(s, o)];
   const kept = { id: s.lines[0].id, productId: p1, quantity: 1, unitPrice: 350 };
-  await refused(409, ...put({ lines: [{ ...kept, quantity: 6 }] }));
   await refused(400, ...put({ paid: 901 }));
   await refused(409, ...put({ lines: [{ ...kept, productId: p2 }] }));
   await refused(400, ...put({ date: dayAt(1) }));
@@ -257,7 +262,7 @@ test('11. vente modifiée : pièces, prix, client et date ; stock, bénéfice et
   assert.deepEqual([(await product(p1)).quantity, (await product(p2)).quantity], [4, 3]);
   assert.deepEqual([await balance(c1), await balance(c2)], [0, 1050]);
   const row = (await journal()).sales.find((x) => x.id === s.id);
-  assert.deepEqual([+row.total, +row.profit], [1150, 1150 - 100 - 400]);
+  assert.deepEqual([+row.total, await profitOf(s.id)], [1150, 1150 - 100 - 400]);
   // Date changée : la vente quitte le journal du jour
   const m = await ok('PUT', `/sales/${s.id}`, editSale(r, { date: dayAt(-3) }));
   assert.equal(new Date(m.date).getTime(), new Date(s.date).getTime() - 3 * 86400_000);

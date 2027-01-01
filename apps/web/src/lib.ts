@@ -77,6 +77,7 @@ export function useList<T>(path: string) {
   return { ...r, rows: r.data?.rows, more: !!r.data?.more, q, setQ, page, setPage };
 }
 
+export const PAYMENT_METHODS = ['Espèces', 'Chèque', 'Virement', 'Carte'];
 export type Reference = { type: 'OEM' | 'MANUFACTURER'; value: string };
 export type Product = {
   id: number; designation: string; compatibleVehicles: string; brand: string; quantity: number;
@@ -93,16 +94,20 @@ export type Sale = {
   discount: Money; labor: Money; total: Money; paid: Money; paymentMethod: string; remaining: Money; dueDate: string | null; lines: SaleLine[];
   /** Dettes antérieures à la facture et reste dû sur elle aujourd'hui, selon les droits */
   debt?: { previous: Money; current: Money };
-  returns: { id: number; date: string; amount: Money; refunded: Money; reason: string; user: string; pieces: number }[];
+  /** Reste dû aujourd'hui, versements et retours déduits */
+  due: Money;
+  returns: SaleReturn[];
 };
+export type SaleReturn = { id: number; date: string; amount: Money; refunded: Money; reason: string; user: string; pieces: number; lines: { saleLineId: number; quantity: number }[] };
 export type Shop = { name: string; address: string; phone: string; legal: string; footer: string; formula: string; logo: string };
 export type JournalData = {
-  sales: { id: number; invoiceNo: string; date: string; client: string; total: Money; paid: Money; remaining: Money; profit: Money }[];
-  labor: { id: number; invoiceNo: string; date: string; client: string; amount: Money; paid: Money; remaining: Money }[];
-  returns: { id: number; invoiceNo: string; date: string; client: string; amount: Money; refunded: Money; reason: string; profit: Money }[];
-  payments: { id: number; date: string; client: string; amount: Money }[];
+  sales: { id: number; invoiceNo: string; date: string; client: string; method: string; total: Money; paid: Money; remaining: Money }[];
+  labor: { id: number; invoiceNo: string; date: string; client: string; observation: string; amount: Money; paid: Money; remaining: Money }[];
+  returns: { id: number; invoiceNo: string; date: string; client: string; amount: Money; refunded: Money; reason: string }[];
+  payments: { id: number; date: string; client: string; amount: Money; method: string; saleId: number | null; invoiceNo: string | null }[];
+  cards: { id: string; origin: string; date: string; client: string; saleId: number | null; invoiceNo: string | null; amount: Money }[];
   cashOuts: { id: number; date: string; amount: Money; reason: string; observation: string; user: string }[];
-  totals: Record<'openingFund' | 'sales' | 'collected' | 'credits' | 'payments' | 'cashOuts' | 'returns' | 'refunds' | 'profit' | 'realCollected' | 'labor' | 'laborCollected', Money>;
+  totals: Record<'openingFund' | 'sales' | 'collected' | 'credits' | 'payments' | 'cashOuts' | 'returns' | 'refunds' | 'labor' | 'card' | 'cashCollected', Money>;
   theoreticalCash: Money;
 };
 export type DayJournal = JournalData & {

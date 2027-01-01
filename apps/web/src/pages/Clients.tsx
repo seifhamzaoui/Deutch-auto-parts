@@ -2,9 +2,9 @@ import { Pencil, Plus, Printer, Trash2 } from 'lucide-react';
 import { useRef, useState, type ReactNode } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { api } from '../api';
-import { can, date, isoDay, money, num, parseAmount, today, useApp, useData, useDebounced, useList, uuid, type Client, type Money } from '../lib';
+import { can, date, fold, isoDay, money, num, parseAmount, PAYMENT_METHODS, today, useApp, useData, useDebounced, useList, uuid, type Client, type Money } from '../lib';
 import { PrintDialog } from '../print';
-import { Dialog, ErrorText, Field, Figures, Heading, Pager, Search, Table, Title, useSubmit } from '../ui';
+import { Combobox, Dialog, ErrorText, Field, Figures, Heading, Pager, Search, Table, Title, useSubmit } from '../ui';
 
 export function Clients() {
   const { user } = useApp();
@@ -46,24 +46,57 @@ function ClientForm({ client: c, onClose, onSaved }: { client?: Client; onClose:
   );
 }
 
+/** Un versement concerne soit une facture précise, soit le compte du client en général. */
 function PaymentForm({ id, name, balance, onClose, onSaved }: { id: number; name: string; balance: Money; onClose: () => void; onSaved: () => void }) {
+  const client = useData<Detail>(`/clients/${id}`);
+  const [linked, setLinked] = useState<boolean | null>(null);
+  const [number, setNumber] = useState('');
   const requestId = useRef(uuid());
+  const unpaid = client.data?.sales.filter((s) => num(s.remaining) > 0);
+  const typed = fold(number);
+  const invoice = unpaid?.find((s) => fold(s.invoiceNo) === typed || (/^\d+$/.test(typed) && Number(s.invoiceNo.replace(/\D/g, '')) === Number(typed)));
   const { busy, error, onSubmit } = useSubmit(async (d) => {
-    await api('POST', `/clients/${id}/payments`, { requestId: requestId.current, amount: parseAmount(String(d.get('amount'))), observation: d.get('observation') });
+    if (linked && !invoice) throw new Error("Aucune facture impayée de ce client ne porte ce numéro.");
+    await api('POST', `/clients/${id}/payments`, {
+      requestId: requestId.current, amount: parseAmount(String(d.get('amount'))), paymentMethod: d.get('method'), observation: d.get('observation'), ...(linked && { saleId: invoice!.id }),
+    });
     onSaved();
   });
   return (
     <Dialog title={`Versement de ${name}`} onClose={onClose}>
-      <form onSubmit={onSubmit} className="space-y-4">
-        <p>Dette restante : <strong>{money(balance)}</strong></p>
-        <Field label="Montant versé (DA)" name="amount" inputMode="decimal" required autoFocus />
-        <Field label="Observation" name="observation" />
-        <ErrorText>{error}</ErrorText>
-        <button className="btn-primary" disabled={busy}>Enregistrer le versement</button>
-      </form>
+      {linked === null ? <>
+        <p className="mb-4">Dette restante : <strong>{money(balance)}</strong></p>
+        <p className="mb-4">Ce versement concerne-t-il une facture existante ?</p>
+        <div className="grid gap-3 sm:grid-cols-2">
+          <button className="btn-secondary" onClick={() => setLinked(true)}>Oui</button>
+          <button className="btn-secondary" onClick={() => setLinked(false)}>Non</button>
+        </div>
+        <ErrorText>{client.error}</ErrorText>
+      </> : (
+        <form onSubmit={onSubmit} className="space-y-4">
+          {linked ? <>
+            <Combobox label="Numéro de la facture" value={number} onChange={setNumber} onPick={(o) => setNumber(o.label)} empty="Aucune facture impayée."
+              options={unpaid?.map((s) => ({ id: s.id, label: s.invoiceNo, hint: `${date(s.date)} · reste ${money(s.remaining)}` }))} />
+            {invoice && <p>{invoice.invoiceNo} du {date(invoice.date)}, reste à payer : <strong>{money(invoice.remaining)}</strong></p>}
+          </> : <p>Versement général. Dette restante : <strong>{money(balance)}</strong></p>}
+          <div className="grid gap-4 sm:grid-cols-2">
+            <Field label="Montant versé (DA)" name="amount" inputMode="decimal" required />
+            <Method />
+          </div>
+          <Field label="Observation" name="observation" />
+          <ErrorText>{error || client.error}</ErrorText>
+          <div className="flex gap-2">
+            <button className="btn-primary" disabled={busy}>Enregistrer le versement</button>
+            <button type="button" className="btn-secondary" onClick={() => setLinked(null)}>Retour</button>
+          </div>
+        </form>)}
     </Dialog>
   );
 }
+const Method = ({ value }: { value?: string }) => (
+  <label className="block"><span className="mb-1 block text-sm font-medium">Mode de paiement</span>
+    <select className="input" name="method" defaultValue={value}>{PAYMENT_METHODS.map((m) => <option key={m}>{m}</option>)}</select></label>
+);
 
 function CreditForm({ id, name, onClose, onSaved }: { id: number; name: string; onClose: () => void; onSaved: () => void }) {
   const requestId = useRef(uuid());
@@ -88,7 +121,7 @@ function CreditForm({ id, name, onClose, onSaved }: { id: number; name: string; 
 
 function PaymentEdit({ payment: p, onClose, onSaved }: { payment: Payment; onClose: () => void; onSaved: () => void }) {
   const { busy, error, onSubmit } = useSubmit(async (d) => {
-    await api('PATCH', `/clients/payments/${p.id}`, { amount: parseAmount(String(d.get('amount'))), date: d.get('date'), observation: d.get('observation') });
+    await api('PATCH', `/clients/payments/${p.id}`, { amount: parseAmount(String(d.get('amount'))), date: d.get('date'), paymentMethod: d.get('method'), observation: d.get('observation') });
     onSaved();
   });
   return (
@@ -96,6 +129,7 @@ function PaymentEdit({ payment: p, onClose, onSaved }: { payment: Payment; onClo
       <form onSubmit={onSubmit} className="space-y-4">
         <Field label="Montant versé (DA)" name="amount" inputMode="decimal" defaultValue={num(p.amount)} required autoFocus />
         <Field label="Date du versement" name="date" type="date" max={today()} defaultValue={isoDay(p.date)} required />
+        <Method value={p.paymentMethod} />
         <Field label="Observation" name="observation" defaultValue={p.observation} />
         <ErrorText>{error}</ErrorText>
         <button className="btn-primary" disabled={busy}>Enregistrer</button>
@@ -104,23 +138,23 @@ function PaymentEdit({ payment: p, onClose, onSaved }: { payment: Payment; onClo
   );
 }
 
-type Payment = { id: number; date: string; amount: Money; observation: string; user: string; balanceAfter: Money };
+type Payment = { id: number; date: string; amount: Money; observation: string; user: string; balanceAfter: Money; paymentMethod: string; saleId: number | null; invoiceNo: string | null };
 type Detail = Client & {
   totals: Record<'purchases' | 'paidAtSale' | 'payments' | 'paid' | 'balance', Money>;
-  sales: { id: number; invoiceNo: string; date: string; total: Money; paidAtSale: Money; returned: Money; credit: Money; remaining: Money; dueDate: string | null }[];
+  sales: { id: number; invoiceNo: string; date: string; observation: string; total: Money; paid: Money; paidAtSale: Money; returned: Money; credit: Money; remaining: Money; dueDate: string | null }[];
   credits: { id: number; date: string; amount: Money; reason: string; observation: string; user: string; remaining: Money }[];
   payments: Payment[];
 };
 export function ClientDetail() {
   const { user } = useApp();
   const { data: c, error, reload } = useData<Detail>(`/clients/${useParams().id}`);
-  const [open, setOpen] = useState<'edit' | 'pay' | 'credit' | null>(null);
+  const [open, setOpen] = useState<'edit' | 'pay' | 'credit' | 'unpaid' | null>(null);
   const [editing, setEditing] = useState<Payment | null>(null);
   const [receipt, setReceipt] = useState<Payment | null>(null);
   const [failure, setFailure] = useState('');
   if (!c) return <><ErrorText>{error}</ErrorText>{!error && 'Chargement…'}</>;
   const saved = () => { setOpen(null); setEditing(null); setFailure(''); void reload(); };
-  const invoice = (s: Detail['sales'][0]) => (can(user, 'SALES', 'INVOICES') ? <Link className="link" to={`/factures/${s.id}`}>{s.invoiceNo}</Link> : s.invoiceNo);
+  const invoice = (s: { id: number; invoiceNo: string }) => (can(user, 'SALES', 'INVOICES') ? <Link className="link" to={`/factures/${s.id}`}>{s.invoiceNo}</Link> : s.invoiceNo);
   const credits = can(user, 'CREDITS');
   const cancel = async (path: string, question: string) => {
     if (!confirm(question)) return;
@@ -136,12 +170,14 @@ export function ClientDetail() {
     })),
   ].sort((a, b) => b.date.localeCompare(a.date));
   const balance = num(c.totals.balance);
+  const unpaid = c.sales.filter((s) => num(s.remaining) > 0);
   return (
     <section>
       <Title actions={<>
         {can(user, 'CLIENTS') && <button className="btn-secondary" onClick={() => setOpen('edit')}>Modifier</button>}
+        <button className="btn-secondary" disabled={!unpaid.length} onClick={() => setOpen('unpaid')}><Printer size={18} /> Imprimer les factures impayées</button>
         {credits && <button className="btn-secondary" onClick={() => setOpen('credit')}>Ajouter un nouveau crédit</button>}
-        {credits && balance > 0 && <button className="btn-primary" onClick={() => setOpen('pay')}>Nouveau versement</button>}
+        {credits && balance > 0 && <button className="btn-primary" onClick={() => setOpen('pay')}>Ajouter un versement</button>}
       </>}>{c.name}</Title>
       <p className="mb-4 text-slate-600">{[c.phone, c.address, c.observation].filter(Boolean).join(' · ')}</p>
       <ErrorText>{failure || error}</ErrorText>
@@ -152,7 +188,7 @@ export function ClientDetail() {
       ]} />
       <Heading>Factures</Heading>
       <Table rows={c.sales} empty="Aucune facture." columns={[
-        { head: 'N° facture', cell: invoice }, { head: 'Date', cell: (s) => date(s.date) }, { head: 'Total', num: true, cell: (s) => money(s.total) },
+        { head: 'N° facture', cell: invoice }, { head: 'Date', cell: (s) => date(s.date) }, { head: 'Observation', cell: (s) => s.observation }, { head: 'Total', num: true, cell: (s) => money(s.total) },
         { head: 'Payé à la vente', num: true, cell: (s) => money(s.paidAtSale) }, { head: 'Retours', num: true, cell: (s) => (num(s.returned) ? money(s.returned) : '') },
         { head: 'Reste dû', num: true, cell: (s) => <strong>{money(s.remaining)}</strong> }, { head: 'Échéance', cell: (s) => date(s.dueDate) },
       ]} />
@@ -166,6 +202,7 @@ export function ClientDetail() {
       <Heading>Versements</Heading>
       <Table rows={c.payments} empty="Aucun versement." columns={[
         { head: 'Date', cell: (p) => date(p.date) }, { head: 'Montant', num: true, cell: (p) => <strong>{money(p.amount)}</strong> },
+        { head: 'Facture', cell: (p) => (p.saleId ? invoice({ id: p.saleId, invoiceNo: p.invoiceNo! }) : 'Général') }, { head: 'Mode', cell: (p) => p.paymentMethod },
         { head: 'Solde après', num: true, cell: (p) => money(p.balanceAfter) }, { head: 'Reçu par', cell: (p) => p.user }, { head: 'Observation', cell: (p) => p.observation },
         { head: 'Actions', cell: (p) => (
           <div className="flex flex-wrap gap-x-4 gap-y-1">
@@ -178,6 +215,7 @@ export function ClientDetail() {
       {open === 'credit' && <CreditForm id={c.id} name={c.name} onClose={() => setOpen(null)} onSaved={saved} />}
       {editing && <PaymentEdit payment={editing} onClose={() => setEditing(null)} onSaved={saved} />}
       {receipt && <PrintDialog title="Bon de versement" file={`Versement ${receipt.id} ${c.name}`} make={(m, shop) => m.paymentReceipt(receipt, c, shop)} onClose={() => setReceipt(null)} />}
+      {open === 'unpaid' && <PrintDialog title={`Factures impayées : ${c.name}`} file={`Factures impayées ${c.name}`} make={(m, shop) => m.unpaidA4(unpaid, c, shop)} onClose={() => setOpen(null)} />}
       {open === 'pay' && <PaymentForm id={c.id} name={c.name} balance={balance} onClose={() => setOpen(null)} onSaved={saved} />}
     </section>
   );

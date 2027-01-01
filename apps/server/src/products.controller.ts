@@ -2,7 +2,7 @@ import {
   Body, ConflictException, Controller, ForbiddenException, Get, HttpCode, NotFoundException, Param, ParseIntPipe,
   Patch, Post, Query,
 } from '@nestjs/common';
-import type { Product, ProductReference, User } from '@prisma/client';
+import type { Prisma, Product, ProductReference, User } from '@prisma/client';
 import { can, CurrentUser, RequirePermission } from './auth.guard';
 import { audit, buildSearchText, D, normRef, page, paged, searchFilter, Tx } from './common';
 import { CreateProductDto, MatchDto, PinDto, ReferenceDto, UpdateProductDto } from './dto';
@@ -10,6 +10,7 @@ import { EventsGateway } from './events.gateway';
 import { StockPin } from './pin';
 import { PrismaService } from './prisma.service';
 
+const french = new Intl.Collator('fr', { sensitivity: 'base', numeric: true });
 export const seesCosts = (u: User) => can(u, 'PURCHASE_PRICES_VIEW', 'PURCHASES');
 const view = (u: User, { searchText, costPurchaseId, ...p }: Product & { references: ProductReference[] }) => {
   const base = { ...p, references: p.references.map(({ type, value }) => ({ type, value })) };
@@ -57,14 +58,34 @@ export class ProductsController {
 
   @RequirePermission('STOCK_VIEW', 'STOCK_EDIT', 'SALES', 'PURCHASES')
   @Get()
-  async list(@CurrentUser() me: User, @Query('q') q = '', @Query('page') p?: string) {
-    const rows = await this.db.product.findMany({
-      where: { archived: false, ...searchFilter(String(q)) },
-      include: { references: { orderBy: { id: 'asc' } } },
-      orderBy: [{ designation: 'asc' }, { id: 'asc' }],
-      ...page(p),
+  async list(@CurrentUser() me: User, @Query('q') q = '', @Query('page') p?: string, @Query('sort') sort?: string) {
+    const { skip, take } = page(p);
+    const ids = (await this.sorted({ archived: false, ...searchFilter(String(q)) }, sort)).slice(skip, skip + take).map((r) => r.id);
+    const rows = new Map((await this.db.product.findMany({
+      where: { id: { in: ids } }, include: { references: { orderBy: { id: 'asc' } } },
+    })).map((r) => [r.id, r]));
+    return paged(ids.flatMap((id) => { const r = rows.get(id); return r ? [view(me, r)] : []; }));
+  }
+
+  /** Ordre A → Z du français (accents et majuscules ignorés), que la base ne connaît pas. Sans marque : à la fin. */
+  private async sorted(where: Prisma.ProductWhereInput, sort?: string) {
+    const rows = await this.db.product.findMany({ where, select: { id: true, designation: true, brand: true } });
+    const byName = (a: (typeof rows)[0], b: (typeof rows)[0]) => french.compare(a.designation, b.designation) || a.id - b.id;
+    return rows.sort(sort !== 'brand' ? byName
+      : (a, b) => Number(!a.brand) - Number(!b.brand) || french.compare(a.brand, b.brand) || byName(a, b));
+  }
+
+  /** Toutes les lignes, pour l'impression du stock. */
+  @RequirePermission('STOCK_VIEW', 'STOCK_EDIT')
+  @Get('print')
+  async print(@Query('available') available?: string, @Query('sort') sort?: string) {
+    const where = { archived: false, ...(available === '1' && { quantity: { gt: 0 } }) };
+    const order = await this.sorted(where, sort);
+    const rows = new Map((await this.db.product.findMany({ where, include: { references: { orderBy: { id: 'asc' } } } })).map((r) => [r.id, r]));
+    return order.flatMap(({ id }) => {
+      const r = rows.get(id);
+      return r ? [{ id, designation: r.designation, brand: r.brand, references: r.references.map((x) => x.value), quantity: r.quantity }] : [];
     });
-    return paged(rows.map((r) => view(me, r)));
   }
 
   /** Voitures déjà saisies, proposées dans les listes. */
@@ -181,7 +202,29 @@ export class ProductsController {
     return this.pin.check(dto.pin, me.id);
   }
 
-  @RequirePermission('STOCK_VIEW', 'STOCK_EDIT')
+  /** Retire la fiche du stock. Les factures et l'historique qui la citent sont conservés. */
+  @RequirePermission('STOCK_EDIT')
+  @Post(':id/delete')
+  @HttpCode(204)
+  async remove(@Param('id', ParseIntPipe) id: number, @Body() dto: PinDto, @CurrentUser() me: User) {
+    await this.pin.check(dto.pin, me.id);
+    await this.db.$transaction(async (tx) => {
+      await lockCatalog(tx);
+      await tx.$executeRaw`SELECT 1 FROM "Product" WHERE "id" = ${id} FOR UPDATE`;
+      const p = await tx.product.findUnique({ where: { id } });
+      if (!p || p.archived) throw new NotFoundException('Cet article a déjà été supprimé.');
+      await tx.product.update({ where: { id }, data: { archived: true, quantity: 0 } });
+      if (p.quantity) {
+        await tx.stockMovement.create({
+          data: { productId: id, type: 'CORRECTION', quantity: -p.quantity, quantityAfter: 0, reason: 'Article supprimé', userId: me.id },
+        });
+      }
+      await audit(tx, me.id, 'DELETE', 'product', id, { designation: p.designation, brand: p.brand, quantity: p.quantity });
+    });
+    this.events.changed('products');
+  }
+
+  @RequirePermission('STOCK_VIEW', 'STOCK_EDIT', 'SALES')
   @Get(':id/history')
   async history(@Param('id', ParseIntPipe) id: number, @CurrentUser() me: User) {
     const costs = seesCosts(me);
@@ -198,7 +241,7 @@ export class ProductsController {
     ]);
     return {
       purchases: purchases.map((l) => ({
-        id: l.id, supplier: l.purchase.supplier.name, date: l.purchase.date, quantity: l.quantity,
+        id: l.id, supplier: l.purchase.supplier.name, invoiceNo: l.purchase.supplierInvoice || `Achat ${l.purchaseId}`, date: l.purchase.date, quantity: l.quantity,
         ...(costs && { unitPrice: l.unitPrice, finalUnitPrice: l.finalUnitPrice }),
       })),
       sales: sales.map((l) => ({

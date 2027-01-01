@@ -3,7 +3,7 @@ import {
 } from '@nestjs/common';
 import { Prisma, User } from '@prisma/client';
 import { can, CurrentUser, RequirePermission } from './auth.guard';
-import { accounts, balanceOf, lockClient, remainingDebts, saleKey } from './clients.controller';
+import { accounts, balanceOf, lockClient, paidOn, remainingDebts, saleKey } from './clients.controller';
 import { assertDayOpen, audit, containsText, D, dayOf, Decimal, isDuplicateRequest, moveToDay, page, paged, parseDay, round2, sum, Tx } from './common';
 import { CreateReturnDto, CreateSaleDto, UpdateSaleDto } from './dto';
 import { EventsGateway } from './events.gateway';
@@ -30,7 +30,7 @@ const view = (s: FullSale) => ({
   })),
   returns: s.returns.map((r) => ({
     id: r.id, date: r.date, amount: r.amount, refunded: r.refunded, reason: r.reason, user: r.user.fullName,
-    pieces: r.lines.reduce((n, l) => n + l.quantity, 0),
+    pieces: r.lines.reduce((n, l) => n + l.quantity, 0), lines: r.lines.map(({ saleLineId, quantity }) => ({ saleLineId, quantity })),
   })),
 });
 
@@ -40,6 +40,12 @@ function pieces(lines: { productId: number; quantity: number }[]) {
   for (const l of lines) out.set(l.productId, (out.get(l.productId) ?? 0) + l.quantity);
   return out;
 }
+
+/** Pièces rendues, par fiche. */
+const returned = (sale: FullSale, lines: { saleLineId: number; quantity: number }[]) =>
+  pieces(lines.map((l) => ({ productId: sale.lines.find((x) => x.id === l.saleLineId)!.productId, quantity: l.quantity })));
+const tooMuch = (max: Decimal) =>
+  new ConflictException(`Remboursement maximum : ${max.toFixed(2)} DA. Le retour réduit d'abord la dette du client.`);
 
 const cleanVin = (s?: string) => s?.replace(/[\s-]/g, '').toUpperCase() || null;
 
@@ -57,19 +63,35 @@ export class SalesController {
       } : {},
       include: { client: true, returns: true }, orderBy: { id: 'desc' }, ...page(p),
     });
+    const ledgers = new Map((await this.db.client.findMany({
+      where: { id: { in: rows.map((s) => s.clientId) } }, include: { sales: { include: { returns: true } }, credits: true, payments: true },
+    })).map((c) => [c.id, remainingDebts(c)]));
+    const due = (s: (typeof rows)[0]) => ledgers.get(s.clientId)?.get(saleKey(s.id)) ?? s.total.sub(s.paidAtSale);
     return paged(rows.map((s) => ({
-      id: s.id, invoiceNo: s.invoiceNo, date: s.date, client: s.client.name, type: s.type, plate: s.plate, total: s.total,
-      paid: s.paidAtSale, remaining: s.total.sub(s.paidAtSale), returned: sum(s.returns.map((r) => r.amount)),
+      id: s.id, invoiceNo: s.invoiceNo, date: s.date, client: s.client.name, type: s.type, plate: s.plate, observation: s.observation, total: s.total,
+      paid: paidOn(s, due(s)), remaining: due(s), returned: sum(s.returns.map((r) => r.amount)),
     })));
   }
 
-  /** Factures d'un véhicule. */
+  /** Un dossier par VIN trouvé : chaque numéro n'apparaît qu'une fois. */
   @RequirePermission('SALES', 'INVOICES')
-  @Get('vehicle')
-  async vehicle(@Query('vin') vin = '') {
+  @Get('vehicles')
+  async vehicles(@Query('vin') vin = '') {
     const v = cleanVin(String(vin));
     if (!v || v.length < 4) throw new BadRequestException('Saisissez au moins 4 caractères du VIN.');
-    return (await this.db.sale.findMany({ where: { vin: containsText(v) }, include: full, orderBy: [{ date: 'desc' }, { id: 'desc' }], take: 200 })).map(view);
+    const rows = await this.db.sale.groupBy({
+      by: ['vin'], where: { vin: containsText(v) }, _count: true, _max: { date: true }, orderBy: { _max: { date: 'desc' } }, take: 200,
+    });
+    return rows.map((r) => ({ vin: r.vin, invoices: r._count, last: r._max.date }));
+  }
+
+  /** Dossier d'un véhicule : toutes ses factures, indépendantes les unes des autres. */
+  @RequirePermission('SALES', 'INVOICES')
+  @Get('vehicle/:vin')
+  async vehicle(@Param('vin') vin: string) {
+    const rows = await this.db.sale.findMany({ where: { vin: cleanVin(vin) ?? '' }, include: full, orderBy: [{ date: 'desc' }, { id: 'desc' }] });
+    if (!rows.length) throw new NotFoundException('Aucune facture pour ce véhicule.');
+    return rows.map(view);
   }
 
   @RequirePermission('SALES', 'INVOICES')
@@ -77,16 +99,17 @@ export class SalesController {
   async get(@Param('id', ParseIntPipe) id: number, @CurrentUser() me: User) {
     const s = await this.db.sale.findUnique({ where: { id }, include: full });
     if (!s) throw new NotFoundException('Facture introuvable.');
-    return { ...view(s), ...(can(me, 'CLIENTS', 'CREDITS') && { debt: await this.debtAt(s) }) };
+    const debt = await this.debtAt(s);
+    return { ...view(s), due: debt.current, ...(can(me, 'CLIENTS', 'CREDITS') && { debt }) };
   }
 
-  /** Dettes antérieures à cette facture, et reste dû sur elle aujourd'hui : utilisés seulement à l'impression. */
+  /** Dettes antérieures à cette facture, et reste dû sur elle aujourd'hui. */
   private async debtAt(s: FullSale) {
     const c = await this.db.client.findUniqueOrThrow({
       where: { id: s.clientId }, include: { sales: { include: { returns: true } }, credits: true, payments: true },
     });
     const own = saleKey(s.id);
-    const debts = [...remainingDebts(c, sum(c.payments.map((p) => p.amount)))];
+    const debts = [...remainingDebts(c)];
     const at = debts.findIndex(([key]) => key === own); // déjà dans l'ordre des dates
     return { previous: sum(debts.slice(0, at).map(([, left]) => left)), current: debts[at][1] };
   }
@@ -146,10 +169,20 @@ export class SalesController {
       const old = await tx.sale.findUniqueOrThrow({ where: { id }, include: full });
       if (old.clientId !== found.clientId) throw new ConflictException('Cette facture a été modifiée entre-temps. Rouvrez-la et recommencez.');
 
+      const linked = await tx.payment.findMany({ where: { saleId: id } });
+      if (linked.length && clientId !== old.clientId) {
+        throw new ConflictException("Des versements sont rattachés à cette facture : son client ne peut plus être changé. Annulez d'abord ces versements.");
+      }
+      const room = (t: Decimal, paid: Prisma.Decimal.Value) =>
+        t.sub(paid).sub(sum(old.returns.map((r) => r.amount.sub(r.refunded)))).sub(sum(linked.map((p) => p.amount)));
+      if (linked.length && room(total, dto.paid).lt(0) && room(total, dto.paid).lt(room(old.total, old.paidAtSale))) {
+        throw new ConflictException("Avec les versements déjà rattachés à cette facture, le montant payé dépasserait son total. Corrigez d'abord ces versements.");
+      }
+
       // La caisse d'une journée clôturée ne change plus ; le reste de la facture peut être corrigé.
       const day = dayOf(old.date);
       const moved = dto.date !== day;
-      if (!old.paidAtSale.eq(dto.paid) || (moved && dto.paid > 0)) {
+      if (!old.paidAtSale.eq(dto.paid) || (dto.paid > 0 && (moved || (dto.paymentMethod ?? old.paymentMethod) !== old.paymentMethod))) {
         await assertDayOpen(tx, day);
         if (moved) await assertDayOpen(tx, dto.date);
       }
@@ -209,8 +242,8 @@ export class SalesController {
   /** Règles de montants, communes à la création et à la modification. */
   private check(dto: CreateSaleDto | UpdateSaleDto) {
     if (!dto.clientId === !dto.client) throw new BadRequestException('Choisissez un client ou créez-en un.');
+    // VIN facultatif : son absence ne bloque jamais une vente atelier
     const vin = dto.type === 'WORKSHOP' ? cleanVin(dto.vin) : null;
-    if (dto.type === 'WORKSHOP' && !vin) throw new BadRequestException('Vente atelier : indiquez le VIN du véhicule.');
     const labor = D(dto.labor ?? 0);
     if (dto.type !== 'WORKSHOP' && !labor.isZero()) throw new BadRequestException("La main-d'œuvre est réservée aux ventes atelier.");
     const parts = sum(dto.lines.map((l) => D(l.unitPrice).mul(l.quantity))).sub(dto.discount);
@@ -226,17 +259,15 @@ export class SalesController {
     return dto.clientId;
   }
 
-  /** Décrément conditionnel, dans l'ordre des fiches : deux postes ne vendent jamais la même dernière pièce. */
+  /** Stock final = stock existant + entrées - sorties, même négatif. Toujours dans l'ordre des fiches : pas d'interblocage. */
   private async moveStock(tx: Tx, delta: Map<number, number>) {
     const after = new Map<number, number>();
     for (const [productId, n] of [...delta].sort((a, b) => a[0] - b[0])) {
       const { count } = await tx.product.updateMany({
-        where: { id: productId, quantity: { gte: -n } }, data: { quantity: { increment: n }, ...(n > 0 && { archived: false }) },
+        where: { id: productId }, data: { quantity: { increment: n }, ...(n > 0 && { archived: false }) },
       });
-      const p = await tx.product.findUnique({ where: { id: productId } });
-      if (!p) throw new NotFoundException('Pièce introuvable.');
-      if (!count) throw new ConflictException(`Stock insuffisant pour « ${p.designation} » : il en reste ${p.quantity}.`);
-      after.set(productId, p.quantity);
+      if (!count) throw new NotFoundException('Pièce introuvable.');
+      after.set(productId, (await tx.product.findUniqueOrThrow({ where: { id: productId } })).quantity);
     }
     return after;
   }
@@ -248,6 +279,7 @@ export class SalesController {
     })).map((p) => [p.id, p]));
     return lines.map((l) => {
       const p = products.get(l.productId)!;
+      if (p.archived) throw new ConflictException(`« ${p.designation} » a été supprimé du stock. Retirez cette ligne.`);
       const ref = p.references.find((r) => r.type === 'MANUFACTURER') ?? p.references[0];
       return {
         productId: p.id, designation: p.designation, reference: ref?.value ?? '', quantity: l.quantity,
@@ -259,7 +291,6 @@ export class SalesController {
   @RequirePermission('SALES')
   @Post(':id/returns')
   async createReturn(@Param('id', ParseIntPipe) id: number, @Body() dto: CreateReturnDto, @CurrentUser() me: User) {
-    if (new Set(dto.lines.map((l) => l.saleLineId)).size !== dto.lines.length) throw new BadRequestException('Pièce en double.');
     await this.db.$transaction(async (tx) => {
       await assertDayOpen(tx);
       const found = await tx.sale.findUnique({ where: { id }, select: { clientId: true } });
@@ -267,44 +298,83 @@ export class SalesController {
       await lockClient(tx, found.clientId); // sérialise aussi deux retours sur la même facture
       const sale = await tx.sale.findUniqueOrThrow({ where: { id }, include: full });
 
-      const back = new Map(dto.lines.map((l) => [l.saleLineId, l.quantity]));
-      let before = D(0);
-      let now = D(0);
-      for (const l of sale.lines) {
-        const done = l.returnLines.reduce((n, r) => n + r.quantity, 0);
-        const qty = back.get(l.id) ?? 0;
-        if (done + qty > l.quantity) throw new ConflictException(`« ${l.designation} » : ${l.quantity - done} pièce(s) au maximum.`);
-        before = before.add(l.unitPrice.mul(done));
-        now = now.add(l.unitPrice.mul(done + qty));
-        back.delete(l.id);
-      }
-      if (back.size) throw new BadRequestException("Une pièce n'appartient pas à cette facture.");
-      // Remise répartie au prorata, en cumulé : un retour complet redonne exactement le total payé.
-      const parts = sale.total.sub(sale.labor);
-      const gross = parts.add(sale.discount);
-      const net = (v: Decimal): Decimal => (gross.isZero() ? D(0) : round2(v.mul(parts).div(gross)));
-      const amount = net(now).sub(net(before));
-
-      const balance = balanceOf((await accounts(tx, [sale.clientId])).get(sale.clientId)!);
-      const maxRefund = Prisma.Decimal.max(0, Prisma.Decimal.min(amount, amount.sub(balance)));
-      if (maxRefund.lt(dto.refunded)) {
-        throw new ConflictException(
-          `Remboursement maximum : ${maxRefund.toFixed(2)} DA. Le retour réduit d'abord la dette du client.`);
-      }
+      const { amount, maxRefund } = await this.valueReturn(tx, sale, dto);
+      if (maxRefund.lt(dto.refunded)) throw tooMuch(maxRefund);
       const ret = await tx.saleReturn.create({
         data: { saleId: id, amount, refunded: dto.refunded, reason: dto.reason, userId: me.id, lines: { create: dto.lines } },
       });
-      const items = dto.lines.map((l) => ({ productId: sale.lines.find((x) => x.id === l.saleLineId)!.productId, quantity: l.quantity }));
-      for (const { productId, quantity } of items.sort((a, b) => a.productId - b.productId)) {
-        const p = await tx.product.update({ where: { id: productId }, data: { quantity: { increment: quantity } } });
+      const after = await this.moveStock(tx, returned(sale, dto.lines));
+      for (const [productId, quantity] of returned(sale, dto.lines)) {
         await tx.stockMovement.create({
           data: {
-            productId, type: 'SALE_RETURN', quantity, quantityAfter: p.quantity, sourceId: ret.id,
+            productId, type: 'SALE_RETURN', quantity, quantityAfter: after.get(productId)!, sourceId: ret.id,
             reason: `Retour ${sale.invoiceNo} : ${dto.reason}`, userId: me.id,
           },
         });
       }
       await audit(tx, me.id, 'CREATE', 'return', ret.id, { invoiceNo: sale.invoiceNo, amount, refunded: dto.refunded, reason: dto.reason });
+    }, { timeout: 30_000, maxWait: 15_000 });
+    this.events.changed('sales');
+    return this.get(id, me);
+  }
+
+  /** Valeur des pièces rendues et remboursement possible, sans compter le retour en cours de modification. */
+  private async valueReturn(tx: Tx, sale: FullSale, dto: CreateReturnDto, current?: FullSale['returns'][number]) {
+    if (new Set(dto.lines.map((l) => l.saleLineId)).size !== dto.lines.length) throw new BadRequestException('Pièce en double.');
+    const back = new Map(dto.lines.map((l) => [l.saleLineId, l.quantity]));
+    let now = D(0);
+    for (const l of sale.lines) {
+      const done = l.returnLines.filter((r) => r.returnId !== current?.id).reduce((n, r) => n + r.quantity, 0);
+      const qty = back.get(l.id) ?? 0;
+      if (done + qty > l.quantity) throw new ConflictException(`« ${l.designation} » : ${l.quantity - done} pièce(s) au maximum.`);
+      now = now.add(l.unitPrice.mul(done + qty));
+      back.delete(l.id);
+    }
+    if (back.size) throw new BadRequestException("Une pièce n'appartient pas à cette facture.");
+    // Remise répartie au prorata, en cumulé : un retour complet redonne exactement le total payé.
+    const parts = sale.total.sub(sale.labor);
+    const gross = parts.add(sale.discount);
+    const net = gross.isZero() ? D(0) : round2(now.mul(parts).div(gross));
+    const amount = Prisma.Decimal.max(0, net.sub(sum(sale.returns.filter((r) => r.id !== current?.id).map((r) => r.amount))));
+    const balance = balanceOf((await accounts(tx, [sale.clientId])).get(sale.clientId)!).add(current ? current.amount.sub(current.refunded) : 0);
+    return { amount, maxRefund: Prisma.Decimal.max(0, Prisma.Decimal.min(amount, amount.sub(balance))) };
+  }
+
+  /** Corrige un retour : stock, valeur et solde du client suivent. */
+  @RequirePermission('SALES')
+  @Put(':id/returns/:returnId')
+  async updateReturn(
+    @Param('id', ParseIntPipe) id: number, @Param('returnId', ParseIntPipe) returnId: number, @Body() dto: CreateReturnDto, @CurrentUser() me: User,
+  ) {
+    await this.db.$transaction(async (tx) => {
+      const found = await tx.sale.findUnique({ where: { id }, select: { clientId: true } });
+      if (!found) throw new NotFoundException('Facture introuvable.');
+      await lockClient(tx, found.clientId);
+      const sale = await tx.sale.findUniqueOrThrow({ where: { id }, include: full });
+      const old = sale.returns.find((r) => r.id === returnId);
+      if (!old) throw new NotFoundException('Retour introuvable.');
+      if (!old.refunded.eq(dto.refunded)) await assertDayOpen(tx, dayOf(old.date)); // la caisse de ce jour change
+      const { amount, maxRefund } = await this.valueReturn(tx, sale, dto, old);
+      // Réduire un remboursement déjà fait reste possible, même si le client a une dette depuis
+      const limit = Prisma.Decimal.max(maxRefund, Prisma.Decimal.min(amount, old.refunded));
+      if (limit.lt(dto.refunded)) throw tooMuch(limit);
+
+      const delta = returned(sale, dto.lines);
+      for (const [productId, n] of returned(sale, old.lines)) delta.set(productId, (delta.get(productId) ?? 0) - n);
+      for (const [k, n] of delta) if (!n) delta.delete(k);
+      const after = await this.moveStock(tx, delta);
+      for (const [productId, quantity] of delta) {
+        await tx.stockMovement.create({
+          data: { productId, type: 'CORRECTION', quantity, quantityAfter: after.get(productId)!, sourceId: returnId, reason: `Retour ${sale.invoiceNo} modifié`, userId: me.id },
+        });
+      }
+      await tx.saleReturnLine.deleteMany({ where: { returnId } });
+      await tx.saleReturn.update({ where: { id: returnId }, data: { amount, refunded: dto.refunded, reason: dto.reason, lines: { create: dto.lines } } });
+      const lines = (xs: { saleLineId: number; quantity: number }[]) => xs.map(({ saleLineId, quantity }) => ({ saleLineId, quantity }));
+      await audit(tx, me.id, 'UPDATE', 'return', returnId, {
+        invoiceNo: sale.invoiceNo, before: { amount: old.amount, refunded: old.refunded, reason: old.reason, lines: lines(old.lines) },
+        after: { amount, refunded: dto.refunded, reason: dto.reason, lines: lines(dto.lines) },
+      });
     }, { timeout: 30_000, maxWait: 15_000 });
     this.events.changed('sales');
     return this.get(id, me);

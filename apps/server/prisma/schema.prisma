@@ -49,7 +49,7 @@ model User {
   username      String       @unique
   fullName      String
   passwordHash  String
-  /// Code PIN du module Bénéfices (propriétaire uniquement)
+  /// Ancien code PIN des Bénéfices : remplacé par le code unique (Setting « stockPin »)
   profitPinHash String?
   role          Role         @default(EMPLOYEE)
   permissions   Permission[]
@@ -68,6 +68,7 @@ model User {
   credits        ClientCredit[]
   orderDrafts    OrderDraft[]
   specialOrders  SpecialOrder[]
+  supplierPayments SupplierPayment[]
   cashDaysOpened CashDay[]       @relation("openedBy")
   cashDaysClosed CashDay[]       @relation("closedBy")
 }
@@ -78,7 +79,7 @@ model Session {
   user        User      @relation(fields: [userId], references: [id], onDelete: Cascade)
   createdAt   DateTime  @default(now()) @db.Timestamptz(3)
   expiresAt   DateTime  @db.Timestamptz(3)
-  /// Module Bénéfices déverrouillé par le code PIN jusqu'à cette heure
+  /// Journal et Bénéfices déverrouillés par le code PIN jusqu'à cette heure
   profitUntil DateTime? @db.Timestamptz(3)
 
   @@index([userId])
@@ -146,6 +147,25 @@ model Supplier {
   phone     String     @default("")
   address   String     @default("")
   purchases Purchase[]
+  payments  SupplierPayment[]
+}
+
+/// Règlement versé à un fournisseur après l'achat, rattaché ou non à une facture
+model SupplierPayment {
+  id          Int       @id @default(autoincrement())
+  requestId   String?   @unique
+  supplierId  Int
+  supplier    Supplier  @relation(fields: [supplierId], references: [id], onDelete: Restrict)
+  purchaseId  Int?
+  purchase    Purchase? @relation(fields: [purchaseId], references: [id], onDelete: Restrict)
+  date        DateTime  @default(now()) @db.Timestamptz(3)
+  amount      Decimal   @db.Decimal(14, 2)
+  observation String    @default("")
+  userId      Int
+  user        User      @relation(fields: [userId], references: [id], onDelete: Restrict)
+
+  @@index([supplierId])
+  @@index([purchaseId])
 }
 
 model Purchase {
@@ -159,6 +179,12 @@ model Purchase {
   transportTotal       Decimal        @default(0) @db.Decimal(14, 2)
   /// Transport non réparti (aucune pièce éligible, ou reste d'arrondi)
   transportUnallocated Decimal        @default(0) @db.Decimal(14, 2)
+  /// Comptant, Versement ou Crédit
+  settlement           String         @default("Comptant")
+  /// Payé à la validation, hors transport. Les règlements suivants sont dans SupplierPayment.
+  paidAtPurchase       Decimal        @default(0) @db.Decimal(14, 2)
+  settlementNote       String         @default("")
+  payments             SupplierPayment[]
   userId               Int
   user                 User           @relation(fields: [userId], references: [id], onDelete: Restrict)
   lines                PurchaseLine[]
@@ -253,6 +279,7 @@ model Sale {
   user        User         @relation(fields: [userId], references: [id], onDelete: Restrict)
   lines       SaleLine[]
   returns     SaleReturn[]
+  payments    Payment[]
 
   @@index([date])
   @@index([clientId])
@@ -316,11 +343,16 @@ model Payment {
   client      Client   @relation(fields: [clientId], references: [id], onDelete: Restrict)
   date        DateTime @default(now()) @db.Timestamptz(3)
   amount      Decimal  @db.Decimal(14, 2)
+  /// Facture concernée ; vide pour un versement général
+  saleId      Int?
+  sale        Sale?    @relation(fields: [saleId], references: [id], onDelete: Restrict)
+  paymentMethod String @default("Espèces")
   observation String   @default("")
   userId      Int
   user        User     @relation(fields: [userId], references: [id], onDelete: Restrict)
 
   @@index([clientId])
+  @@index([saleId])
   @@index([date])
 }
 

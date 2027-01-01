@@ -35,15 +35,17 @@ type Ledger = {
 };
 export const saleKey = (id: number) => `sale-${id}`;
 export const creditKey = (id: number) => `credit-${id}`;
-/** Les versements soldent les dettes les plus anciennes d'abord. Rend le reste dû par facture ou crédit, dans l'ordre des dates. */
-export function remainingDebts(c: Ledger, payments: Decimal) {
-  const due = [
-    ...c.sales.map((s) => ({
-      key: saleKey(s.id), id: s.id, date: s.date, left: s.total.sub(s.paidAtSale).sub(sum(s.returns.map((r) => r.amount.sub(r.refunded)))),
-    })),
-    ...c.credits.map((k) => ({ key: creditKey(k.id), id: k.id, date: k.date, left: k.amount })),
-  ].sort((a, b) => +a.date - +b.date || a.id - b.id);
-  let pool = payments.add(sum(due.filter((d) => d.left.lt(0)).map((d) => d.left.neg())));
+type Debt = { key: string; id: number; date: Date; left: Decimal };
+/**
+ * Reste dû par facture ou crédit, dans l'ordre des dates. Un versement rattaché ne paie que sa facture ;
+ * les versements généraux soldent ensuite les dettes les plus anciennes. Sert aux clients et, à part, aux fournisseurs.
+ */
+export function settle(debts: Debt[], payments: { key: string | null; amount: Decimal }[]) {
+  const keys = new Set(debts.map((d) => d.key));
+  const own = (key: string) => sum(payments.filter((p) => p.key === key).map((p) => p.amount));
+  const due = debts.map((d) => ({ ...d, left: d.left.sub(own(d.key)) })).sort((a, b) => +a.date - +b.date || a.id - b.id);
+  let pool = sum(payments.filter((p) => !p.key || !keys.has(p.key)).map((p) => p.amount));
+  pool = pool.add(sum(due.filter((d) => d.left.lt(0)).map((d) => d.left.neg())));
   const out = new Map<string, Decimal>();
   for (const { key, left } of due) {
     const used = left.gt(0) ? Prisma.Decimal.min(left, pool) : D(0);
@@ -52,6 +54,17 @@ export function remainingDebts(c: Ledger, payments: Decimal) {
   }
   return out;
 }
+export function remainingDebts(c: Ledger & { payments: { saleId: number | null; amount: Decimal }[] }) {
+  return settle([
+    ...c.sales.map((s) => ({
+      key: saleKey(s.id), id: s.id, date: s.date, left: s.total.sub(s.paidAtSale).sub(sum(s.returns.map((r) => r.amount.sub(r.refunded)))),
+    })),
+    ...c.credits.map((k) => ({ key: creditKey(k.id), id: k.id, date: k.date, left: k.amount })),
+  ], c.payments.map((p) => ({ key: p.saleId === null ? null : saleKey(p.saleId), amount: p.amount })));
+}
+/** Valeur d'une facture encore due ou déjà payée, retours déduits : total = retours + payé + reste. */
+export const paidOn = (s: { total: Decimal; returns: { amount: Decimal }[] }, left: Decimal) =>
+  s.total.sub(sum(s.returns.map((r) => r.amount))).sub(left);
 
 type Paid = { id: number; date: Date; amount: Decimal };
 /** Solde du client juste après un versement, d'après les opérations datées jusqu'à lui. */
@@ -101,7 +114,7 @@ export class ClientsController {
       where: { ...(q ? { name: containsText(String(q)) } : {}), OR: [{ sales: { some: {} } }, { credits: { some: {} } }] },
       include: {
         sales: { include: { returns: true } }, credits: true,
-        payments: { orderBy: [{ date: 'desc' }, { id: 'desc' }], take: 1 },
+        payments: { orderBy: [{ date: 'desc' }, { id: 'desc' }] },
       },
       orderBy: { name: 'asc' },
     });
@@ -111,7 +124,7 @@ export class ClientsController {
       .filter((c) => c.credits.length || c.sales.some((s) => s.total.gt(s.paidAtSale)))
       .map((c) => {
         const a = acc.get(c.id)!;
-        const left = remainingDebts(c, a.payments);
+        const left = remainingDebts(c);
         const late = c.sales.filter((s) => s.dueDate && s.dueDate < limit && left.get(saleKey(s.id))!.gt(0));
         return {
           id: c.id, name: c.name, phone: c.phone, balance: balanceOf(a), payments: a.payments,
@@ -135,12 +148,12 @@ export class ClientsController {
       include: {
         sales: { include: { returns: true }, orderBy: [{ date: 'desc' }, { id: 'desc' }] },
         credits: { include: { user: true }, orderBy: [{ date: 'desc' }, { id: 'desc' }] },
-        payments: { include: { user: true }, orderBy: [{ date: 'desc' }, { id: 'desc' }] },
+        payments: { include: { user: true, sale: true }, orderBy: [{ date: 'desc' }, { id: 'desc' }] },
       },
     });
     if (!c) throw new NotFoundException('Client introuvable.');
     const a = (await accounts(this.db, [id])).get(id)!;
-    const left = remainingDebts(c, a.payments);
+    const left = remainingDebts(c);
     return {
       id: c.id, name: c.name, address: c.address, phone: c.phone, observation: c.observation,
       totals: {
@@ -148,7 +161,7 @@ export class ClientsController {
         paid: a.paidAtSale.sub(a.refunded).add(a.payments), balance: balanceOf(a),
       },
       sales: c.sales.map((s) => ({
-        id: s.id, invoiceNo: s.invoiceNo, date: s.date, total: s.total, paidAtSale: s.paidAtSale, dueDate: s.dueDate,
+        id: s.id, invoiceNo: s.invoiceNo, date: s.date, observation: s.observation, paid: paidOn(s, left.get(saleKey(s.id))!), total: s.total, paidAtSale: s.paidAtSale, dueDate: s.dueDate,
         returned: sum(s.returns.map((r) => r.amount)), credit: s.total.sub(s.paidAtSale), remaining: left.get(saleKey(s.id)),
       })),
       credits: c.credits.map((k) => ({
@@ -156,7 +169,8 @@ export class ClientsController {
         remaining: left.get(creditKey(k.id)),
       })),
       payments: c.payments.map((p) => ({
-        id: p.id, date: p.date, amount: p.amount, observation: p.observation, user: p.user.fullName, balanceAfter: balanceAfter(c, p),
+        id: p.id, date: p.date, amount: p.amount, observation: p.observation, user: p.user.fullName, paymentMethod: p.paymentMethod,
+        saleId: p.saleId, invoiceNo: p.sale?.invoiceNo ?? null, balanceAfter: balanceAfter(c, p),
       })),
     };
   }
@@ -201,8 +215,11 @@ export class ClientsController {
         if (balanceOf(a).lt(dto.amount)) {
           throw new ConflictException(`Le versement dépasse la dette restante (${balanceOf(a).toFixed(2)} DA).`);
         }
+        if (dto.saleId !== undefined) {
+          this.assertRoom(await tx.client.findUniqueOrThrow({ where: { id }, include: ledger }), dto.saleId, dto.amount);
+        }
         const p = await tx.payment.create({ data: { ...dto, clientId: id, userId: me.id } });
-        await audit(tx, me.id, 'CREATE', 'payment', p.id, { clientId: id, amount: dto.amount });
+        await audit(tx, me.id, 'CREATE', 'payment', p.id, { clientId: id, amount: dto.amount, saleId: dto.saleId, paymentMethod: p.paymentMethod });
         return p;
       });
       this.events.changed('payments');
@@ -213,6 +230,14 @@ export class ClientsController {
     }
   }
 
+  /** Un versement rattaché ne dépasse jamais le reste dû de sa facture. */
+  private assertRoom(c: Prisma.ClientGetPayload<{ include: typeof ledger }>, saleId: number, amount: number) {
+    const sale = c.sales.find((s) => s.id === saleId);
+    if (!sale) throw new NotFoundException("Cette facture n'existe pas pour ce client.");
+    const left = remainingDebts(c).get(saleKey(saleId))!;
+    if (left.lt(amount)) throw new ConflictException(`Le versement dépasse le reste dû de ${sale.invoiceNo} (${left.toFixed(2)} DA).`);
+  }
+
   @RequirePermission('CREDITS')
   @Patch('payments/:id')
   @HttpCode(204)
@@ -221,13 +246,19 @@ export class ClientsController {
       const { before, client } = await this.lockPayment(tx, id);
       const day = dayOf(before.date);
       const moved = dto.date !== day;
-      if (moved || !before.amount.eq(dto.amount)) {
+      const paymentMethod = dto.paymentMethod ?? before.paymentMethod;
+      if (moved || !before.amount.eq(dto.amount) || paymentMethod !== before.paymentMethod) {
         await assertDayOpen(tx, day);
         if (moved) await assertDayOpen(tx, dto.date);
       }
       const balance = balanceOf((await accounts(tx, [client.id])).get(client.id)!).add(before.amount);
       if (before.amount.lt(dto.amount) && balance.lt(dto.amount)) {
         throw new ConflictException(`Le versement dépasse la dette restante (${balance.toFixed(2)} DA).`);
+      }
+      if (before.saleId !== null) {
+        const sale = client.sales.find((s) => s.id === before.saleId)!;
+        if (dto.date < dayOf(sale.date)) throw new ConflictException(`Ce versement concerne ${sale.invoiceNo}, du ${dayOf(sale.date).split('-').reverse().join('/')} : il ne peut pas la précéder.`);
+        if (before.amount.lt(dto.amount)) this.assertRoom({ ...client, payments: client.payments.filter((p) => p.id !== id) }, before.saleId, dto.amount);
       }
       let date = before.date;
       if (moved) {
@@ -239,10 +270,10 @@ export class ClientsController {
           throw new ConflictException(`À cette date, le client ne devait que ${Prisma.Decimal.max(0, after.add(dto.amount)).toFixed(2)} DA.`);
         }
       }
-      const p = await tx.payment.update({ where: { id }, data: { amount: dto.amount, date, observation: dto.observation } });
+      const p = await tx.payment.update({ where: { id }, data: { amount: dto.amount, date, paymentMethod, observation: dto.observation } });
       await audit(tx, me.id, 'UPDATE', 'payment', id, {
-        client: client.name, before: { amount: before.amount, date: before.date, observation: before.observation },
-        after: { amount: p.amount, date: p.date, observation: p.observation },
+        client: client.name, before: { amount: before.amount, date: before.date, paymentMethod: before.paymentMethod, observation: before.observation },
+        after: { amount: p.amount, date: p.date, paymentMethod, observation: p.observation },
       });
     });
     this.events.changed('payments');

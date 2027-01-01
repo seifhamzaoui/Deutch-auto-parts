@@ -25,7 +25,7 @@ const today = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Africa/Algiers' }).f
 const line = (o) => ({ designation: 'X', brand: '', compatibleVehicles: '', references: [], location: '', quantity: 1, unitPrice: 0, salePrice: 0, ...o });
 const ref = (value, type = 'OEM') => ({ type, value });
 const buy = (lines, transportTotal = 0, o = {}) =>
-  ({ requestId: randomUUID(), supplier: 'Fournisseur A', transportTotal, lines: lines.map(line), ...o });
+  ({ requestId: randomUUID(), supplier: 'Fournisseur A', settlement: 'Comptant', transportTotal, lines: lines.map(line), ...o });
 const sale = (o) => ({ requestId: randomUUID(), type: 'STANDARD', observation: '', discount: 0, paid: 0, ...o });
 const find = async (q, token) => (await ok('GET', `/products?q=${encodeURIComponent(q)}`, undefined, token)).rows;
 const newClient = (name) => ok('POST', '/clients', { name, address: '', phone: '', observation: '' });
@@ -119,15 +119,15 @@ test('versements simultanés : la dette ne devient pas négative', async () => {
   assert.equal(rs.filter((r) => r.status === 201).length, 1);
 });
 
-test('ventes simultanées : jamais de stock négatif, factures sans trou ni doublon', async () => {
+test('ventes simultanées : stock négatif exact, factures sans trou ni doublon', async () => {
   const [a, b] = [await stock('Disque avant', 5, 700, 1000), await stock('Disque arrière', 5, 700, 1000)];
   const c = await newClient('Client Simultané');
   const rs = await Promise.all(Array.from({ length: 10 }, (_, i) => api('POST', '/sales', sale({
     clientId: c.id, paid: 2000,
     lines: (i % 2 ? [a, b] : [b, a]).map((p) => ({ productId: p.id, quantity: 1, unitPrice: 1000 })),
   }))));
-  assert.deepEqual(rs.map((r) => r.status).sort(), [...Array(5).fill(201), ...Array(5).fill(409)]);
-  assert.equal((await find('Disque')).reduce((n, p) => n + p.quantity, 0), 0);
+  assert.ok(rs.every((r) => r.status === 201));
+  assert.deepEqual((await find('Disque')).map((p) => p.quantity), [-5, -5]);
   const nos = (await db.sale.findMany({ orderBy: { id: 'asc' } })).map((s) => +s.invoiceNo.slice(4)).sort((x, y) => x - y);
   assert.deepEqual(nos, nos.map((_, i) => i + 1));
 });
@@ -141,14 +141,14 @@ test('vente renvoyée deux fois : une seule facture', async () => {
   assert.equal((await find('Bougie'))[0].quantity, 3);
 });
 
-test('vente refusée : montants incohérents, vente atelier sans véhicule', async () => {
+test('vente refusée : montants incohérents, pièce inconnue', async () => {
   const p = (await find('Bougie'))[0];
   const lines = [{ productId: p.id, quantity: 1, unitPrice: 200 }];
   const client = { name: 'Fantôme', address: '', phone: '', observation: '' };
-  for (const o of [{ paid: 201 }, { discount: 201 }, { paid: -1 }, { type: 'WORKSHOP' }, { lines: [] }, { paid: 0.001 }]) {
+  for (const o of [{ paid: 201 }, { discount: 201 }, { paid: -1 }, { lines: [] }, { paid: 0.001 }]) {
     assert.equal((await api('POST', '/sales', sale({ client, lines, ...o }))).status, 400, JSON.stringify(o));
   }
-  assert.equal((await api('POST', '/sales', sale({ client, lines: [{ ...lines[0], quantity: 99 }] }))).status, 409);
+  assert.equal((await api('POST', '/sales', sale({ client, lines: [{ ...lines[0], productId: 999999 }] }))).status, 404);
   assert.equal(await db.client.count({ where: { name: 'Fantôme' } }), 0);
 });
 
@@ -158,7 +158,7 @@ test('vente atelier retrouvée par VIN', async () => {
     type: 'WORKSHOP', vin: 'wdd 204 0021a123456', paid: 12000, observation: 'Vidange',
     client: { name: 'Garage Oran', address: 'Oran', phone: '05', observation: '' }, lines: [{ productId: p.id, quantity: 1, unitPrice: 12000 }],
   }));
-  const [v] = await ok('GET', '/sales/vehicle?vin=WDD2040021A123456');
+  const [v] = await ok('GET', '/sales/vehicle/WDD2040021A123456');
   assert.deepEqual([v.client.name, v.vin, v.lines[0].oem.length, v.lines[0].manufacturer.length], ['Garage Oran', 'WDD2040021A123456', 3, 1]);
   assert.ok(!JSON.stringify(v).includes('unitCost'));
 });
@@ -185,7 +185,7 @@ test('droits : prix d’achat, Journal, Bénéfices et audit cachés aux employ�
   const h = await ok('GET', `/products/${p.id}/history`, undefined, seller);
   assert.ok(!JSON.stringify([h.purchases, h.prices]).match(/unitPrice|urchasePrice/));
   for (const path of [`/journal/day/${today}`, '/journal/days', `/journal/period?from=${today}&to=${today}`, `/profits?from=${today}&to=${today}`,
-    '/profits/status', '/audit', '/backups', '/purchases', '/clients/credits']) {
+    '/pin', '/audit', '/backups', '/purchases', '/clients/credits']) {
     assert.equal((await api('GET', path, undefined, seller)).status, 403, path);
   }
   const dash = await ok('GET', '/dashboard', undefined, seller);
@@ -193,7 +193,24 @@ test('droits : prix d’achat, Journal, Bénéfices et audit cachés aux employ�
   // Même avec tous les droits attribuables
   await ok('PATCH', `/users/${sellerId}`, { permissions: ['STOCK_VIEW', 'STOCK_EDIT', 'PURCHASE_PRICES_VIEW', 'PURCHASES', 'SALES', 'CLIENTS', 'CREDITS', 'INVOICES'] });
   assert.equal((await api('GET', `/journal/day/${today}`, undefined, seller)).status, 403);
-  assert.equal((await api('GET', '/profits/status', undefined, seller)).status, 403);
+  assert.equal((await api('GET', '/pin', undefined, seller)).status, 403);
+});
+
+test('journal : code PIN obligatoire, le même pour les Bénéfices et le stock', async () => {
+  const urls = [`/journal/day/${today}`, '/journal/days', `/journal/period?from=${today}&to=${today}`, `/profits?from=${today}&to=${today}`];
+  const statuses = async () => { const out = []; for (const u of urls) out.push((await api('GET', u)).status); return [...new Set(out)]; };
+  assert.deepEqual(await statuses(), [403]);
+  assert.equal((await api('POST', '/journal/open', { date: today, openingFund: 1 })).status, 403);
+  assert.equal((await api('POST', '/settings/stock-pin', { pin: '1234', password: 'faux' })).status, 400);
+  assert.equal((await api('POST', '/settings/stock-pin', { pin: '12a4', password: P })).status, 400);
+  await ok('POST', '/settings/stock-pin', { pin: '1234', password: P });
+  assert.equal((await api('POST', '/pin/unlock', { pin: '0000' })).status, 400);
+  assert.deepEqual(await statuses(), [403]);
+  await ok('POST', '/pin/unlock', { pin: '1234' });
+  assert.deepEqual(await statuses(), [200]);
+  await ok('POST', '/settings/stock-pin', { pin: '1234', password: P }); // code redéfini : tout se verrouille
+  assert.deepEqual(await statuses(), [403]);
+  await ok('POST', '/pin/unlock', { pin: '1234' });
 });
 
 test('journal : formules de caisse, clôture bloquante, réouverture', async () => {
@@ -203,12 +220,13 @@ test('journal : formules de caisse, clôture bloquante, réouverture', async () 
   const t = Object.fromEntries(Object.entries(j.totals).map(([k, v]) => [k, +v]));
   const near = (a, b) => assert.ok(Math.abs(a - b) < 0.005, `${a} != ${b}`);
   near(t.credits, t.sales - t.collected);
-  near(t.realCollected, t.collected + t.payments);
+  near(t.cashCollected, t.collected + t.payments); // rien par carte
   near(t.payments, 31000);
   near(t.refunds, 150);
   near(+j.theoreticalCash, 3000 + t.collected + t.payments - 500 - 150);
   const turbo = j.sales.find((s) => +s.total === 20000);
-  assert.deepEqual([+turbo.paid, +turbo.remaining, +turbo.profit], [0, 20000, 6000]); // bénéfice même non payé
+  assert.deepEqual([+turbo.paid, +turbo.remaining], [0, 20000]);
+  assert.ok(!/profit/i.test(JSON.stringify(j)));
   await ok('POST', `/journal/day/${today}/close`, { countedCash: +j.theoreticalCash - 3000 });
   assert.equal(+(await ok('GET', '/journal/days')).rows[0].difference, -3000);
   const p = (await find('Bougie'))[0];
@@ -217,24 +235,23 @@ test('journal : formules de caisse, clôture bloquante, réouverture', async () 
   assert.equal((await api('POST', '/journal/cash-outs', { amount: 1, reason: 'x', observation: '' })).status, 409);
   await ok('POST', `/journal/day/${today}/reopen`);
   const per = await ok('GET', `/journal/period?from=${today}&to=${today}`);
-  assert.equal(per.totals.profit, j.totals.profit);
+  assert.deepEqual(per.totals, j.totals);
   assert.equal((await api('GET', '/journal/period?from=2026-02-30&to=2026-03-01')).status, 400);
 });
 
-test('bénéfices : code PIN obligatoire, total identique au Journal', async () => {
+test('bénéfices : total exact, verrouillage et tentatives limitées', async () => {
   const url = `/profits?from=${today}&to=${today}`;
-  assert.equal((await api('GET', url)).status, 403);
-  assert.equal((await api('POST', '/profits/pin', { pin: '1234', password: 'faux' })).status, 400);
-  assert.equal((await api('POST', '/profits/pin', { pin: '12a4', password: P })).status, 400);
-  await ok('POST', '/profits/pin', { pin: '1234', password: P });
-  assert.equal((await api('POST', '/profits/unlock', { pin: '0000' })).status, 400);
-  await ok('POST', '/profits/unlock', { pin: '1234' });
   const r = await ok('GET', url);
-  assert.equal(+r.total, +(await ok('GET', `/journal/day/${today}`)).totals.profit);
+  const sales = await db.sale.findMany({ include: { lines: true, returns: { include: { lines: { include: { saleLine: true } } } } } });
+  const expected = sales.reduce((n, s) => n + (s.total - s.labor) - s.lines.reduce((m, l) => m + l.unitCost * l.quantity, 0)
+    - s.returns.reduce((m, x) => m + +x.amount - x.lines.reduce((k, l) => k + l.saleLine.unitCost * l.quantity, 0), 0), 0);
+  assert.ok(Math.abs(+r.total - expected) < 0.005, `${r.total} != ${expected}`);
+  assert.ok(r.rows.some((x) => x.designation === 'Turbo' && +x.unitProfit === 3000)); // bénéfice même non payé
   for (const x of r.rows) assert.equal(+x.profit, +((x.unitPrice - x.unitCost) * x.quantity).toFixed(2));
-  await ok('POST', '/profits/lock');
+  await ok('POST', '/pin/lock');
+  assert.equal((await api('GET', url)).status, 403);
   const rs = [];
-  for (let i = 0; i < 6; i++) rs.push((await api('POST', '/profits/unlock', { pin: '0000' })).status);
+  for (let i = 0; i < 6; i++) rs.push((await api('POST', '/pin/unlock', { pin: '0000' })).status);
   assert.deepEqual(rs, [400, 400, 400, 400, 400, 429]);
 });
 

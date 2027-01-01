@@ -50,5 +50,5 @@ async function suite(name, n) {
 }
 
 if (!bundle) await buildServer();
-const codes = await Promise.all(['api', 'metier', 'corrections'].map((name, i) => suite(name, i * 2 + (bundle ? 1 : 0))));
+const codes = await Promise.all(['api', 'metier', 'corrections', 'reglements'].map((name, i) => suite(name, i * 2 + (bundle ? 1 : 0))));
 process.exit(Math.max(...codes));
