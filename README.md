@@ -32,3 +32,7 @@ Ne jamais modifier une migration déjà livrée : le serveur refuserait de déma
 
 GitHub Actions lance les tests, crée l'installateur et publie la release. Les PC installés la détectent ensuite seuls.
 Le dépôt indiqué dans `apps/desktop/electron-builder.yml` doit rester public.
+
+## Reprendre les données de l'ancien logiciel
+
+`npm run convert -- "data files/db.mdb"` produit `deutsch-donnees.dapimport` (à choisir dans Paramètres → Importer des données) et `deutsch-a-verifier.txt`. L'import remplace les données commerciales ; il peut être refait avec une base Access plus récente.

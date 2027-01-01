@@ -1,6 +1,6 @@
 {
   "name": "@dap/server",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "private": true,
   "scripts": {
     "generate": "prisma generate",

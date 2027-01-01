@@ -16,6 +16,7 @@ export function Settings() {
       <ErrorText>{shop.error}</ErrorText>
       {shop.data && <ShopForm shop={shop.data} />}
       <Backups />
+      <ImportData />
       <Heading>Code PIN</Heading>
       <p className="mb-4 max-w-2xl text-slate-600">Un seul code pour tout : modifier ou supprimer un article du stock, ouvrir le Journal et les Bénéfices.</p>
       <PinForm onSaved={() => setPinSaved('Code PIN enregistré.')} />
@@ -90,6 +91,40 @@ function Backups() {
       </div>
       {restore && <Restore file={restore} onClose={() => setRestore('')} />}
     </>
+  );
+}
+
+function ImportData() {
+  const [file, setFile] = useState<File>();
+  const [done, setDone] = useState('');
+  return (
+    <>
+      <Heading>Importer des données</Heading>
+      <p className="mb-4 max-w-2xl text-slate-600">Reprend les articles, achats, ventes, clients et fournisseurs d'un fichier préparé depuis votre ancien logiciel (.dapimport).</p>
+      <label className="btn-secondary inline-block cursor-pointer focus-within:outline-2">Choisir un fichier
+        <input type="file" accept=".dapimport" className="sr-only" onChange={(e) => { setDone(''); setFile(e.target.files?.[0]); e.target.value = ''; }} /></label>
+      <div className="mt-3"><Done>{done}</Done></div>
+      {file && <ImportDialog file={file} onClose={() => setFile(undefined)} onDone={(m) => { setFile(undefined); setDone(m); }} />}
+    </>
+  );
+}
+
+function ImportDialog({ file, onClose, onDone }: { file: File; onClose: () => void; onDone: (message: string) => void }) {
+  const { busy, error, onSubmit } = useSubmit(async (d) => {
+    const { counts: n, backup } = await api<{ counts: Record<string, number>; backup: string }>('POST', '/import', file, { 'x-password': encodeURIComponent(String(d.get('password'))) });
+    const num = (t: string) => (n[t] ?? 0).toLocaleString('fr-FR');
+    onDone(`Import terminé : ${num('Product')} articles (anciens articles supprimés compris), ${num('Purchase')} achats, ${num('Sale')} ventes, ${num('Client')} clients et ${num('Supplier')} fournisseurs. Sauvegarde de l'état précédent : ${backup}`);
+  });
+  return (
+    <Dialog title="Importer des données" onClose={onClose}>
+      <form onSubmit={onSubmit} className="space-y-4">
+        <p>Fichier : <strong>{file.name}</strong></p>
+        <p>Le stock, les achats, les ventes, les clients, les fournisseurs et le journal actuels seront <strong>remplacés</strong> par ceux du fichier. Les utilisateurs, les paramètres, le code PIN et les commandes à préparer sont conservés. Une sauvegarde est faite juste avant.</p>
+        <Field label="Votre mot de passe" name="password" type="password" autoComplete="current-password" required />
+        <ErrorText>{error}</ErrorText>
+        <div className="flex justify-end gap-2"><button type="button" className="btn-secondary" onClick={onClose}>Annuler</button><button className="btn-primary" disabled={busy}>{busy ? 'Import en cours…' : 'Remplacer et importer'}</button></div>
+      </form>
+    </Dialog>
   );
 }
 

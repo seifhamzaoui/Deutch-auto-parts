@@ -186,7 +186,7 @@ async function handle(request: Request): Promise<Response> {
     if (isServer) await startServer().catch(() => {});
     if (!server) return Response.json({ message: 'Adresse du serveur non configurée.' }, { status: 503 });
     const headers = new Headers();
-    for (const h of ['authorization', 'content-type']) {
+    for (const h of ['authorization', 'x-password', 'content-type']) {
       const v = request.headers.get(h);
       if (v) headers.set(h, v);
     }

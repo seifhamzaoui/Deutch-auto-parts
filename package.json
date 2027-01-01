@@ -1,6 +1,6 @@
 {
   "name": "deutsch-auto-parts",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "private": true,
   "workspaces": [
     "apps/*"
@@ -11,14 +11,16 @@
     "build": "npm run build -w @dap/server && npm run build -w @dap/web && npm run build -w @dap/desktop",
     "test": "node --test scripts/parser.test.mjs && node scripts/test.mjs",
     "demo": "node scripts/demo.mjs",
+    "convert": "node scripts/convert.mjs",
     "bundle": "node scripts/bundle.mjs",
     "test:bundle": "node --test scripts/newpc.test.mjs && node scripts/test.mjs --bundle",
     "dist": "npm run bundle && npm run build -w @dap/web && npm run dist -w @dap/desktop"
   },
   "devDependencies": {
-    "@types/node": "^24",
-    "typescript": "~5.9",
     "@embedded-postgres/windows-x64": "19.0.0-beta.20",
-    "esbuild": "^0.28"
+    "@types/node": "^24",
+    "esbuild": "^0.28",
+    "mdb-reader": "^4.0.0",
+    "typescript": "~5.9"
   }
 }

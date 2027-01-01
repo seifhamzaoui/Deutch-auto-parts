@@ -304,7 +304,7 @@ const ENTITIES: Record<string, string> = {
 };
 const ACTIONS: Record<string, string> = {
   CREATE: 'Création', UPDATE: 'Modification', DELETE: 'Suppression', CANCEL: 'Annulation', CORRECT_STOCK: 'Correction de stock', CREATE_OWNER: 'Création du propriétaire', CHANGE_PASSWORD: 'Mot de passe changé',
-  SET_PIN: 'Code PIN changé', OPEN: 'Ouverture', CLOSE: 'Clôture', REOPEN: 'Réouverture', BACKUP: 'Sauvegarde', RESTORE: 'Restauration',
+  SET_PIN: 'Code PIN changé', OPEN: 'Ouverture', CLOSE: 'Clôture', REOPEN: 'Réouverture', BACKUP: 'Sauvegarde', RESTORE: 'Restauration', IMPORT: 'Import',
 };
 export function AuditLog() {
   const [entity, setEntity] = useState('');

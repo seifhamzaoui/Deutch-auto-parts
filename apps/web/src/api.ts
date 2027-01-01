@@ -62,17 +62,19 @@ export class ApiError extends Error {
 let onExpired = () => {};
 export const setOnExpired = (fn: () => void) => { onExpired = fn; };
 
-export async function api<T = void>(method: string, path: string, body?: unknown): Promise<T> {
+export async function api<T = void>(method: string, path: string, body?: unknown, extra: Record<string, string> = {}): Promise<T> {
   const token = getToken();
+  const file = body instanceof Blob;
   let res: Response;
   try {
     res = await fetch(`/api${path}`, {
       method,
       headers: {
-        ...(body !== undefined && { 'content-type': 'application/json' }),
+        ...(body !== undefined && { 'content-type': file ? 'application/octet-stream' : 'application/json' }),
+        ...extra,
         ...(token && { authorization: `Bearer ${token}` }),
       },
-      body: body === undefined ? undefined : JSON.stringify(body),
+      body: body === undefined || file ? body : JSON.stringify(body),
     });
   } catch {
     throw new ApiError(0, 'Serveur injoignable. Vérifiez le réseau et le PC serveur.');

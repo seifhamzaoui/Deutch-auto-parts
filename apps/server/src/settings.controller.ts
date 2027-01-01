@@ -1,8 +1,9 @@
 import {
-  BadRequestException, Body, Controller, Get, HttpCode, OnModuleDestroy, OnModuleInit, Post, Put,
+  BadRequestException, Body, Controller, Get, Headers, HttpCode, OnModuleDestroy, OnModuleInit, Post, Put, Req,
 } from '@nestjs/common';
 import { verify } from '@node-rs/argon2';
 import type { User } from '@prisma/client';
+import type { Request } from 'express';
 import { accessSync, constants, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { CurrentUser, OwnerOnly } from './auth.guard';
@@ -10,6 +11,7 @@ import { BACKUP_NAME, createBackup, listBackups, pruneBackups, restoreBackup, wr
 import { audit } from './common';
 import { BackupDirDto, RestoreDto, SetPinDto, ShopDto } from './dto';
 import { EventsGateway } from './events.gateway';
+import { importData, readUpload } from './import';
 import { StockPin } from './pin';
 import { PrismaService } from './prisma.service';
 
@@ -148,5 +150,26 @@ export class SettingsController implements OnModuleInit, OnModuleDestroy {
     }
     await this.db.auditLog.create({ data: { action: 'RESTORE', entity: 'setting', entityId: dto.file } });
     this.events.disconnectAll();
+  }
+
+  /** Fichier envoyé tel quel (application/octet-stream), mot de passe dans l'en-tête, encodé comme une URL. */
+  @OwnerOnly()
+  @Post('import')
+  @HttpCode(200)
+  async import(@Req() req: Request, @Headers('x-password') password: string | undefined, @CurrentUser() me: User) {
+    const data = await readUpload(req);
+    let plain = '';
+    try { plain = decodeURIComponent(password ?? ''); } catch { /* en-tête mal formé : refusé ci-dessous */ }
+    if (!(await verify(me.passwordHash, plain))) throw new BadRequestException('Mot de passe incorrect.');
+    const backup = await this.backup('avantimport');
+    let counts: Record<string, number>;
+    try {
+      counts = await importData(process.env.DATABASE_URL!, data, me.id);
+    } catch (e) {
+      throw new BadRequestException((e as Error).message);
+    }
+    await audit(this.db, me.id, 'IMPORT', 'setting', 'import', { ...counts, backup });
+    for (const entity of ['products', 'purchases', 'clients', 'sales', 'journal']) this.events.changed(entity);
+    return { counts, backup };
   }
 }

@@ -3,6 +3,8 @@ dist/
 release/
 bundle/
 .data/
+data files/
+*.dapimport
 .env
 *.log
 *.tsbuildinfo
